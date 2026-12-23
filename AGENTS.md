@@ -1,3 +1,15 @@
+# Personal Fork Notes (pisces312)
+
+本仓库是 `pisces312/Mobiinfer-Android` 个人 fork，上游为 `IPADS-SAI/Mobiinfer-Android`。
+
+- 设计/计划文档：`D:\workspace\design\mobiinf\PLAN.md`（本地 Windows 路径；修改代码或讨论方案前先阅读）。
+- 当前功能分支：`feat/external-models-dir`（基于 fork 的 `main`，v0.5.11）。
+- 当前目标：在 Android App 中支持把手机 `Download/models` 作为模型存储目录，并注册本地 Qwen3.5-4B / Qwen3.5-9B GGUF 条目。
+- 本地测试模型：`D:\models\gguf\qwen3-5-4B-Q4_K_M.gguf`（Windows 已测通）、`D:\models\Qwen3.5-9B-GGUF\Qwen3.5-9B-UD-Q4_K_XL.gguf`。
+- Git 约定：`origin` 指向个人 fork，`upstream` 指向原仓库；commit / push 前必须先征得用户确认。
+
+---
+
 # Instructions for llama.cpp-omni
 
 This file defines the current policy for llama.cpp-omni. The inherited llama.cpp policy is archived in [AGENTS.llama.cpp.md](AGENTS.llama.cpp.md).
