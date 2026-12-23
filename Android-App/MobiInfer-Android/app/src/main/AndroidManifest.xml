@@ -28,7 +28,14 @@
          older devices working without asking for broad storage access. -->
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
-        android:maxSdkVersion="28" />
+        android:maxSdkVersion="29" />
+    <!-- Personal-fork extension: opt-in model storage in the shared public
+         Download/models directory. Android 11+ requires "All files access"
+         granted from system settings (Android 10 uses legacy WRITE permission).
+         Not Play-policy compliant; intended for personal/sideloaded builds. -->
+    <uses-permission
+        android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
+        tools:ignore="ScopedStorage" />
 
     <!-- Self-update: lets the app hand a downloaded APK to the system installer.
          Android 8+ additionally requires the user to allow "install unknown
@@ -38,6 +45,7 @@
     <application
         android:name=".MiniCPMApplication"
         android:allowBackup="true"
+        android:requestLegacyExternalStorage="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"

@@ -11,9 +11,12 @@ import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.PersistableBundle
+import android.provider.Settings
 import android.util.Log
 import android.view.View
 import android.view.WindowManager
@@ -84,6 +87,7 @@ class ModelManagerActivity : AppCompatActivity() {
 
     private var lastRunningModelId: String? = null
     private var pendingDownloadModelId: String? = null
+    private var pendingSwitchToDownloads = false
     private var downloadPreflightInProgress = false
     private var diagnosticsExportInProgress = false
     private var refreshStatesJob: Job? = null
@@ -122,6 +126,38 @@ class ModelManagerActivity : AppCompatActivity() {
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (granted && ::engine.isInitialized) {
                 engine.refreshLocalApiForegroundService(force = true)
+            }
+        }
+
+    private val allFilesAccessLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+            if (!pendingSwitchToDownloads) return@registerForActivityResult
+            pendingSwitchToDownloads = false
+            if (ModelStorage.hasDownloadsStorageAccess(applicationContext)) {
+                selectModelStorageMode(ModelPrefsStore.MODEL_STORAGE_MODE_DOWNLOADS)
+            } else {
+                updateModelStorageLocationUi()
+                Toast.makeText(
+                    this,
+                    R.string.model_storage_location_permission_denied,
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+
+    private val legacyStoragePermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (!pendingSwitchToDownloads) return@registerForActivityResult
+            pendingSwitchToDownloads = false
+            if (granted && ModelStorage.hasDownloadsStorageAccess(applicationContext)) {
+                selectModelStorageMode(ModelPrefsStore.MODEL_STORAGE_MODE_DOWNLOADS)
+            } else {
+                updateModelStorageLocationUi()
+                Toast.makeText(
+                    this,
+                    R.string.model_storage_location_permission_denied,
+                    Toast.LENGTH_SHORT
+                ).show()
             }
         }
 
@@ -189,6 +225,7 @@ class ModelManagerActivity : AppCompatActivity() {
         setupContextSize()
         setupSamplingTemperature()
         setupKvSnapshots()
+        setupModelStorageLocation()
         setupImageParameters()
         setupAdvancedAccordion()
         setupRuntimeLogs()
@@ -2120,6 +2157,136 @@ class ModelManagerActivity : AppCompatActivity() {
     }
 
     // ------------------------------------------------------------------
+    // Model storage directory (internal vs public Download/models)
+    // ------------------------------------------------------------------
+
+    private fun setupModelStorageLocation() {
+        findViewById<MaterialButton>(R.id.btn_model_storage_location).setOnClickListener {
+            showModelStorageLocationDialog()
+        }
+        updateModelStorageLocationUi()
+    }
+
+    private fun updateModelStorageLocationUi() {
+        if (isDestroyed) return
+        val mode = ModelStorage.effectiveModelStorageMode(applicationContext)
+        val modeLabel = getString(
+            if (mode == ModelPrefsStore.MODEL_STORAGE_MODE_DOWNLOADS) {
+                R.string.model_storage_location_downloads
+            } else {
+                R.string.model_storage_location_internal
+            }
+        )
+        val path = ModelStorage.modelDir(applicationContext)
+        val requestedDownloads =
+            ModelPrefsStore.getModelStorageMode(applicationContext) ==
+                ModelPrefsStore.MODEL_STORAGE_MODE_DOWNLOADS
+        val fallbackText = if (requestedDownloads &&
+            mode == ModelPrefsStore.MODEL_STORAGE_MODE_INTERNAL &&
+            !ModelStorage.hasDownloadsStorageAccess(applicationContext)
+        ) {
+            getString(R.string.model_storage_location_current_fallback_format, modeLabel, path)
+        } else {
+            getString(R.string.model_storage_location_current_format, modeLabel, path)
+        }
+        findViewById<TextView>(R.id.tv_model_storage_location_path).text = fallbackText
+    }
+
+    private fun showModelStorageLocationDialog() {
+        if (isDestroyed || isFinishing) return
+        val effectiveMode = ModelStorage.effectiveModelStorageMode(applicationContext)
+        val labels = arrayOf(
+            getString(R.string.model_storage_location_internal),
+            getString(R.string.model_storage_location_downloads),
+        )
+        val checked = if (effectiveMode == ModelPrefsStore.MODEL_STORAGE_MODE_DOWNLOADS) 1 else 0
+        AlertDialog.Builder(this)
+            .setTitle(R.string.model_storage_location_dialog_title)
+            .setMessage(R.string.model_storage_location_dialog_message)
+            .setSingleChoiceItems(labels, checked) { dialog, which ->
+                dialog.dismiss()
+                if (which == 0) {
+                    selectModelStorageMode(ModelPrefsStore.MODEL_STORAGE_MODE_INTERNAL)
+                } else {
+                    requestDownloadsStorageMode()
+                }
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun requestDownloadsStorageMode() {
+        if (Environment.getExternalStorageState() != Environment.MEDIA_MOUNTED) {
+            Toast.makeText(this, R.string.model_storage_location_unavailable, Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (ModelStorage.hasDownloadsStorageAccess(applicationContext)) {
+            selectModelStorageMode(ModelPrefsStore.MODEL_STORAGE_MODE_DOWNLOADS)
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            pendingSwitchToDownloads = true
+            val appIntent = Intent(
+                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                Uri.parse("package:$packageName")
+            )
+            try {
+                allFilesAccessLauncher.launch(appIntent)
+            } catch (_: ActivityNotFoundException) {
+                val fallbackIntent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+                try {
+                    allFilesAccessLauncher.launch(fallbackIntent)
+                } catch (_: ActivityNotFoundException) {
+                    pendingSwitchToDownloads = false
+                    Toast.makeText(
+                        this,
+                        R.string.model_storage_location_permission_required,
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        } else {
+            pendingSwitchToDownloads = true
+            legacyStoragePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        }
+    }
+
+    private fun selectModelStorageMode(mode: String) {
+        if (mode == ModelPrefsStore.MODEL_STORAGE_MODE_DOWNLOADS &&
+            Environment.getExternalStorageState() != Environment.MEDIA_MOUNTED
+        ) {
+            Toast.makeText(this, R.string.model_storage_location_unavailable, Toast.LENGTH_SHORT).show()
+            updateModelStorageLocationUi()
+            return
+        }
+        if (ModelPrefsStore.getModelStorageMode(applicationContext) == mode &&
+            ModelStorage.effectiveModelStorageMode(applicationContext) == mode
+        ) {
+            updateModelStorageLocationUi()
+            return
+        }
+        ModelPrefsStore.setModelStorageMode(applicationContext, mode)
+        ModelStorage.clearLocalFilesPresenceCache()
+        lifecycleScope.launch(Dispatchers.IO) {
+            ModelStorage.modelDirFile(applicationContext).mkdirs()
+        }
+        updateModelStorageLocationUi()
+        refreshStates()
+        val modeLabel = getString(
+            if (mode == ModelPrefsStore.MODEL_STORAGE_MODE_DOWNLOADS) {
+                R.string.model_storage_location_downloads
+            } else {
+                R.string.model_storage_location_internal
+            }
+        )
+        Toast.makeText(
+            this,
+            getString(R.string.model_storage_location_switched, modeLabel),
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    // ------------------------------------------------------------------
     // Text-to-image generation parameters
     // ------------------------------------------------------------------
 
@@ -2335,6 +2502,9 @@ class ModelManagerActivity : AppCompatActivity() {
                 val states: Map<String, ModelRowUi>,
             )
             val fast = withContext(Dispatchers.IO) {
+                // Re-scan the active model directory so files added/removed via
+                // USB or a file manager appear without restarting the app.
+                ScannedModelRegistry.refresh(applicationContext)
                 val resolvedModels = if (!probed) {
                     emptyList()
                 } else {
@@ -2398,6 +2568,7 @@ class ModelManagerActivity : AppCompatActivity() {
                 for (model in fast.models) {
                     coroutineContext.ensureActive()
                     if (model.retired) continue
+                    if (model.localRelativePath != null) continue
                     val currentUi = fast.states[model.id] ?: continue
                     if (currentUi.state != ModelRowState.READY) continue
                     if (LlamaEngine.hasBundleUpdate(applicationContext, model)) {
@@ -2534,6 +2705,18 @@ class ModelManagerActivity : AppCompatActivity() {
             Toast.makeText(this, R.string.model_retired_download_disabled, Toast.LENGTH_SHORT).show()
             return
         }
+        if (!model.hasRemoteSources && !model.hasDirectUrls) {
+            Toast.makeText(
+                this,
+                getString(
+                    R.string.model_local_gguf_missing_hint,
+                    model.ggufFileName,
+                    ModelStorage.modelDirFor(applicationContext, model)
+                ),
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
         if (ModelDownloadController.isRunning) {
             Toast.makeText(this, R.string.toast_downloading, Toast.LENGTH_SHORT).show()
             return
@@ -2650,12 +2833,22 @@ class ModelManagerActivity : AppCompatActivity() {
             // directory still exists (or was deleted partially). With `||`,
             // deleting a fully downloaded model left its shared-file claims
             // behind, and the last 6 GB claim could then never be released.
-            val deletedDir = dir.exists() && dir.deleteRecursively()
+            val downloadsMode =
+                ModelStorage.effectiveModelStorageMode(applicationContext) ==
+                    ModelPrefsStore.MODEL_STORAGE_MODE_DOWNLOADS
+            val deletedDir = if (downloadsMode || model.localRelativePath != null) {
+                // Public models directory and scanned local models are
+                // user-managed/shared: remove only this file's payload instead
+                // of wiping a directory that may contain sibling models.
+                ModelStorage.deleteModelPayload(applicationContext, model)
+            } else {
+                dir.exists() && dir.deleteRecursively()
+            }
             ModelStorage.invalidateDigestCacheUnder(applicationContext, dir)
             val releasedExtras = releaseOwnedExtras(model)
             val deleted = deletedDir || releasedExtras
             val stillPresent = ModelStorage.hasAnyLocalFiles(applicationContext, model)
-            if (model.retired && !stillPresent) {
+            if ((model.retired || model.localRelativePath != null) && !stillPresent) {
                 val storedId = ModelPrefsStore.prefs(applicationContext)
                     .getString(ModelPrefsStore.KEY_SELECTED_MODEL, null)
                 if (storedId == model.id) {
@@ -2697,6 +2890,7 @@ class ModelManagerActivity : AppCompatActivity() {
         modelAdapter.updateSelection(selectedModelForMode()?.id ?: "")
         updateMemoryBudgetVisibility()
         refreshKvSnapshotStats()
+        updateModelStorageLocationUi()
         if (findViewById<View>(R.id.settings_local_api_panel).isVisible || localApiPort > 0) {
             refreshLocalApi()
         }

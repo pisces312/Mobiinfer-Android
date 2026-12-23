@@ -1,8 +1,13 @@
 package com.mobiinfer.demo
 
+import android.Manifest
 import android.content.Context
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Environment
 import android.util.Log
+import androidx.core.content.ContextCompat
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
@@ -71,14 +76,100 @@ object ModelStorage {
     // updated by off-main scans/deletes so Main-thread getSelectedModel() never does disk I/O.
     private val localFilesPresenceCache = ConcurrentHashMap<String, Boolean>()
 
-    fun modelDir(context: Context): String =
-        File(context.filesDir, MODEL_SUBDIR).absolutePath
+    fun internalModelDir(context: Context): File = File(context.filesDir, MODEL_SUBDIR)
 
-    fun modelDirFor(context: Context, model: ModelInfo): String =
-        File(modelDir(context), model.effectiveDirName).absolutePath
+    /**
+     * Shared public `Download/models` directory (e.g.
+     * `/storage/emulated/0/Download/models`). Used only when the user opts in
+     * from Model Manager and grants the required storage access.
+     */
+    @Suppress("DEPRECATION")
+    fun downloadsModelDir(): File =
+        File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), MODEL_SUBDIR)
 
-    fun modelPath(context: Context, model: ModelInfo): String =
-        File(modelDirFor(context, model), model.ggufFileName).absolutePath
+    fun hasDownloadsStorageAccess(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return Environment.isExternalStorageManager()
+        }
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.WRITE_EXTERNAL_STORAGE
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    internal fun shouldUseDownloadsDir(
+        requestedMode: String,
+        accessGranted: Boolean,
+        externalStorageMounted: Boolean = true,
+    ): Boolean =
+        requestedMode == ModelPrefsStore.MODEL_STORAGE_MODE_DOWNLOADS &&
+            accessGranted && externalStorageMounted
+
+    private fun isExternalStorageMounted(): Boolean =
+        Environment.getExternalStorageState() == Environment.MEDIA_MOUNTED
+
+    /** Storage mode actually in effect after permission / mount fallback. */
+    fun effectiveModelStorageMode(context: Context): String =
+        if (shouldUseDownloadsDir(
+                requestedMode = ModelPrefsStore.getModelStorageMode(context),
+                accessGranted = hasDownloadsStorageAccess(context),
+                externalStorageMounted = isExternalStorageMounted(),
+            )
+        ) ModelPrefsStore.MODEL_STORAGE_MODE_DOWNLOADS
+        else ModelPrefsStore.MODEL_STORAGE_MODE_INTERNAL
+
+    fun modelDirFile(context: Context): File =
+        if (effectiveModelStorageMode(context) == ModelPrefsStore.MODEL_STORAGE_MODE_DOWNLOADS) {
+            downloadsModelDir()
+        } else {
+            internalModelDir(context)
+        }
+
+    fun modelDir(context: Context): String = modelDirFile(context).absolutePath
+
+    /**
+     * Resolves a scanned local GGUF file path relative to the active model
+     * root, rejecting absolute paths, traversal segments, and canonical paths
+     * escaping the root.
+     */
+    private fun localScannedFile(context: Context, model: ModelInfo): File? {
+        val relative = model.localRelativePath?.trim()?.replace('\\', '/')
+        if (relative.isNullOrEmpty() || relative.startsWith("/") || relative.contains("..")) {
+            return null
+        }
+        val root = modelDirFile(context)
+        val rootCanonical = try {
+            root.canonicalFile
+        } catch (_: Throwable) {
+            return null
+        }
+        val candidate = File(rootCanonical, relative)
+        val canonical = try {
+            candidate.canonicalFile
+        } catch (_: Throwable) {
+            return null
+        }
+        val rootPrefix = rootCanonical.absolutePath.let {
+            if (it.endsWith(File.separator)) it else it + File.separator
+        }
+        return canonical.takeIf { it.absolutePath.startsWith(rootPrefix) }
+    }
+
+    fun modelDirFor(context: Context, model: ModelInfo): String {
+        if (model.localRelativePath != null) {
+            val localFile = localScannedFile(context, model)
+            val parent = localFile?.parentFile ?: modelDirFile(context)
+            return parent.absolutePath
+        }
+        return File(modelDir(context), model.effectiveDirName).absolutePath
+    }
+
+    fun modelPath(context: Context, model: ModelInfo): String {
+        if (model.localRelativePath != null) {
+            localScannedFile(context, model)?.let { return it.absolutePath }
+        }
+        return File(modelDirFor(context, model), model.ggufFileName).absolutePath
+    }
 
     fun trustedPackageFile(context: Context, model: ModelInfo): File {
         require(!isUnsafeDirName(model.effectiveDirName)) {
@@ -359,6 +450,10 @@ object ModelStorage {
 
     /** Per-model completeness check (any model, not just the selection). */
     fun modelsExist(context: Context, model: ModelInfo): Boolean {
+        if (model.localRelativePath != null) {
+            val file = localScannedFile(context, model) ?: return false
+            return file.isFile && file.length() > 0L
+        }
         val dir = File(modelDirFor(context, model))
         if (model.extraFiles.isNotEmpty()) {
             if (missingExpertFile(dir, model) != null) return false
@@ -386,6 +481,10 @@ object ModelStorage {
 
     /** Bytes this model owns on its own under its per-model directory. */
     fun ownDownloadedBytes(context: Context, model: ModelInfo): Long {
+        if (model.localRelativePath != null) {
+            val file = localScannedFile(context, model)
+            return if (file != null && file.isFile) file.length() else 0L
+        }
         val dir = File(modelDirFor(context, model))
         if (!dir.exists()) return 0L
         var total = 0L
@@ -399,7 +498,12 @@ object ModelStorage {
      * Updates the in-memory presence cache for lock-free Main-thread reads.
      */
     fun hasAnyLocalFiles(context: Context, model: ModelInfo): Boolean {
-        val present = hasAnyLocalFiles(File(modelDirFor(context, model)))
+        val present = if (model.localRelativePath != null) {
+            val file = localScannedFile(context, model)
+            file != null && file.isFile && file.length() > 0L
+        } else {
+            hasAnyLocalFiles(File(modelDirFor(context, model)))
+        }
         localFilesPresenceCache[model.id] = present
         return present
     }
@@ -484,11 +588,17 @@ object ModelStorage {
     fun findOrphanedModelDirs(
         context: Context,
         activeBackend: RuntimeBackend? = null
-    ): List<OrphanedModelDir> =
-        findOrphanedModelDirs(
+    ): List<OrphanedModelDir> {
+        // Public Download/models is user-managed; never offer to clean unknown
+        // directories there, otherwise unrelated user files could be removed.
+        if (effectiveModelStorageMode(context) == ModelPrefsStore.MODEL_STORAGE_MODE_DOWNLOADS) {
+            return emptyList()
+        }
+        return findOrphanedModelDirs(
             modelsRoot = File(modelDir(context)),
             knownDirNames = ModelInfo.knownStorageDirNames(activeBackend)
         )
+    }
 
     internal fun findOrphanedModelDirs(
         modelsRoot: File,
@@ -544,6 +654,9 @@ object ModelStorage {
         activeBackend: RuntimeBackend? = null,
         isDownloadActive: Boolean = isAnyDownloadActive()
     ): Long {
+        if (effectiveModelStorageMode(context) == ModelPrefsStore.MODEL_STORAGE_MODE_DOWNLOADS) {
+            return -1L
+        }
         ensureDigestCacheLoaded(context)
         return deleteOrphanedModelDir(
             modelsRoot = File(modelDir(context)),
@@ -551,6 +664,31 @@ object ModelStorage {
             knownDirNames = ModelInfo.knownStorageDirNames(activeBackend),
             isDownloadActive = isDownloadActive
         )
+    }
+
+    /**
+     * Deletes only the files owned by [model] inside its model directory,
+     * leaving sibling files intact. Used for the shared public Download/models
+     * directory where one folder (e.g. `gguf/`) may hold multiple user files.
+     */
+    fun deleteModelPayload(context: Context, model: ModelInfo): Boolean {
+        val dir = File(modelDirFor(context, model))
+        val targets = ArrayList<File>()
+        val primary = File(modelPath(context, model))
+        targets += primary
+        targets += File(primary.path + ".part")
+        targets += File(primary.path + ".tmp")
+        model.mmprojFileName?.let { targets += File(dir, it) }
+        model.draftFileName?.let { targets += File(dir, it) }
+        model.acousticFileName?.let { targets += File(dir, it) }
+        model.expertsDirectory?.let { targets += File(dir, it) }
+        var deleted = false
+        for (target in targets) {
+            if (!target.exists()) continue
+            val ok = if (target.isDirectory) target.deleteRecursively() else target.delete()
+            deleted = deleted || ok
+        }
+        return deleted
     }
 
     internal fun deleteOrphanedModelDir(

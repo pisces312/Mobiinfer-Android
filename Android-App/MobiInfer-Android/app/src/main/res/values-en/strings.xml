@@ -708,4 +708,28 @@
     <string name="xiaomi_npu_mmap_notice_title">Notice for Xiaomi devices</string>
     <string name="xiaomi_npu_mmap_notice_message">Xiaomi / HyperOS restricts NPU memory-mapping size, so the app may crash during use.\n\nElastic expert cache resizing has been turned off by default to improve stability; if crashes still occur, try lowering the memory budget or context length in Model Manager.</string>
     <string name="xiaomi_npu_mmap_notice_ok">Got it</string>
+
+    <!-- Personal fork: local Qwen3.5 GGUF catalog entries -->
+    <string name="model_desc_qwen35_4b">Local Qwen3.5-4B GGUF (Q4_K_M, ~2.7 GB), text-only. Place the file in the gguf folder under the selected model directory for offline use; online download is not provided.</string>
+    <string name="model_desc_qwen35_9b">Local Qwen3.5-9B GGUF (UD-Q4_K_XL, ~6.0 GB), text-only. Place the file in the Qwen3.5-9B-GGUF folder under the selected model directory for offline use; online download is not provided.</string>
+
+    <!-- Personal fork: switchable model storage directory -->
+    <string name="model_storage_location_title">Model storage directory</string>
+    <string name="model_storage_location_description">Uses app-private storage by default. Switch to public Download/models to place GGUF files directly via USB or a file manager. The app automatically scans the active model directory recursively for all standalone GGUF files (skipping helper files such as mmproj) and lists them as local models; Android 11+ requires “All files access”. Reload models after switching; existing files are not migrated automatically.</string>
+    <string name="model_storage_location_change">Change</string>
+    <string name="model_storage_location_dialog_title">Choose model storage directory</string>
+    <string name="model_storage_location_dialog_message">Public directory examples:\n/storage/emulated/0/Download/models/gguf/qwen3-5-4B-Q4_K_M.gguf\n/storage/emulated/0/Download/models/Qwen3.5-9B-GGUF/Qwen3.5-9B-UD-Q4_K_XL.gguf\n\nThe app automatically scans every standalone .gguf under the active model directory (up to 4 levels deep) and lists it as a local model; mmproj files are auto-associated as vision projectors. After switching, select and reload the model; existing files are not migrated automatically.</string>
+    <string name="model_storage_location_internal">App-private storage</string>
+    <string name="model_storage_location_downloads">Public Download/models</string>
+    <string name="model_storage_location_current_format">Current: %1$s\n%2$s</string>
+    <string name="model_storage_location_switched">Switched to %1$s, refreshing model list</string>
+    <string name="model_storage_location_permission_denied">Storage access not granted; staying on app-private storage</string>
+    <string name="model_storage_location_permission_required">Grant “All files access” to use public Download/models</string>
+    <string name="model_storage_location_current_fallback_format">Current: %1$s (All files access is not granted, so the public Download/models directory cannot be read)\n%2$s</string>
+    <string name="model_storage_access_prompt_title">Scan models in Download/models</string>
+    <string name="model_storage_access_prompt_message">MobiInfer automatically scans GGUF files under Download/models on the phone. Grant "All files access" to see and select the models stored there.</string>
+    <string name="model_storage_access_prompt_grant">Grant access</string>
+    <string name="model_storage_access_prompt_internal">Use internal storage</string>
+    <string name="model_storage_location_unavailable">External storage is unavailable; cannot switch to public Download/models</string>
+    <string name="model_local_gguf_missing_hint">This local model entry has no online download. Put %1$s in %2$s</string>
 </resources>

@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
 import android.util.Log
@@ -231,6 +232,24 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.StartActivityForResult()
     ) { otaUpdateCoordinator.retryPendingInstall() }
 
+    private var storageAccessPromptShown = false
+    private var pendingStorageAccessRequest = false
+    private val allFilesAccessLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        if (!pendingStorageAccessRequest) return@registerForActivityResult
+        pendingStorageAccessRequest = false
+        if (ModelStorage.hasDownloadsStorageAccess(applicationContext)) {
+            refreshScannedModelsAsync()
+        } else {
+            Toast.makeText(
+                this,
+                R.string.model_storage_location_permission_denied,
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
     private val otaUpdateCoordinator: OtaUpdateCoordinator by lazy {
         OtaUpdateCoordinator(
             activity = this,
@@ -427,6 +446,7 @@ class MainActivity : AppCompatActivity() {
         initViews()
         syncSelectedModelUi()
         setupRecyclerView()
+        refreshScannedModelsAsync()
 
         val restoredConversation = savedInstanceState?.getString(STATE_CURRENT_CONVERSATION)
         if (restoredConversation != null) {
@@ -457,6 +477,61 @@ class MainActivity : AppCompatActivity() {
         crashReportCoordinator.checkAndPromptOnLaunch()
 
         maybeShowXiaomiNpuMmapNotice()
+        maybePromptForDownloadsStorageAccess()
+    }
+
+    /**
+     * The personal fork defaults to the public Download/models directory. When
+     * the user has not granted "All files access" yet, explain why the local
+     * GGUF files are invisible and offer to open the system permission page.
+     */
+    private fun maybePromptForDownloadsStorageAccess() {
+        if (isFinishing || isDestroyed) return
+        if (storageAccessPromptShown) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        if (ModelPrefsStore.getModelStorageMode(applicationContext) !=
+            ModelPrefsStore.MODEL_STORAGE_MODE_DOWNLOADS
+        ) return
+        if (ModelStorage.hasDownloadsStorageAccess(applicationContext)) return
+        storageAccessPromptShown = true
+        AlertDialog.Builder(this)
+            .setTitle(R.string.model_storage_access_prompt_title)
+            .setMessage(R.string.model_storage_access_prompt_message)
+            .setPositiveButton(R.string.model_storage_access_prompt_grant) { _, _ ->
+                launchDownloadsStorageAccessSettings()
+            }
+            .setNegativeButton(R.string.model_storage_access_prompt_internal) { _, _ ->
+                ModelPrefsStore.setModelStorageMode(
+                    applicationContext,
+                    ModelPrefsStore.MODEL_STORAGE_MODE_INTERNAL
+                )
+                ModelStorage.clearLocalFilesPresenceCache()
+                refreshScannedModelsAsync()
+            }
+            .show()
+    }
+
+    private fun launchDownloadsStorageAccessSettings() {
+        val appIntent = Intent(
+            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+            Uri.parse("package:$packageName")
+        )
+        pendingStorageAccessRequest = true
+        try {
+            allFilesAccessLauncher.launch(appIntent)
+        } catch (_: android.content.ActivityNotFoundException) {
+            val fallbackIntent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+            try {
+                allFilesAccessLauncher.launch(fallbackIntent)
+            } catch (_: android.content.ActivityNotFoundException) {
+                pendingStorageAccessRequest = false
+                Toast.makeText(
+                    this,
+                    R.string.model_storage_location_permission_required,
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
     }
 
     private fun maybeShowXiaomiNpuMmapNotice() {
@@ -1603,6 +1678,22 @@ class MainActivity : AppCompatActivity() {
         refreshWelcomeCard(!isVision)
     }
 
+    /**
+     * Refreshes dynamic local-GGUF entries off the main thread and re-syncs
+     * the selected-model title/UI if the active model directory changed.
+     */
+    private fun refreshScannedModelsAsync() {
+        if (isDestroyed || isFinishing) return
+        lifecycleScope.launch {
+            withContext(Dispatchers.IO) {
+                ScannedModelRegistry.refresh(applicationContext)
+            }
+            if (isDestroyed || isFinishing) return@launch
+            syncSelectedModelUi()
+            updateUIForModelType()
+        }
+    }
+
     private fun syncSelectedModelUi() {
         val modelName = LlamaEngine.getSelectedModel(applicationContext).displayName
         val switchHint = getString(R.string.select_model_named, modelName)
@@ -1613,43 +1704,60 @@ class MainActivity : AppCompatActivity() {
 
     /** Toolbar dropdown that changes [selectedModelId] only (lazy loading). */
     private fun showModelSelector() {
-        val models = ModelInfo.availableModelsFor(LlamaEngine.getActiveBackend())
-        val selectedId = LlamaEngine.getSelectedModel(this).id
-        val labels = models.map { it.displayName }
-        val popup = ListPopupWindow(this)
-        popup.anchorView = btnModelSelect
-        val popupAdapter = object : ArrayAdapter<String>(
-            this, R.layout.item_model_option, R.id.tv_option_text, labels
-        ) {
-            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                val view = super.getView(position, convertView, parent)
-                view.findViewById<View>(R.id.iv_option_check).visibility =
-                    if (models[position].id == selectedId) View.VISIBLE else View.INVISIBLE
-                return view
+        if (isDestroyed || isFinishing) return
+        // Refresh the directory scan before showing the list so a GGUF file
+        // added through USB / a file manager is visible even if the startup
+        // scan has not finished yet.
+        lifecycleScope.launch {
+            withContext(Dispatchers.IO) {
+                ScannedModelRegistry.refresh(applicationContext)
             }
-        }
-        popup.setAdapter(popupAdapter)
-        popup.isModal = true
-        popup.width = (resources.displayMetrics.widthPixels * 0.8f).toInt()
-        popup.setOnItemClickListener { _, _, position, _ ->
-            popup.dismiss()
-            val model = models[position]
-            if (model.id == LlamaEngine.getSelectedModel(this).id) return@setOnItemClickListener
-            lifecycleScope.launch { engine.stopLocalApi() }
-            LlamaEngine.setSelectedModel(this, model.id)
+            if (isDestroyed || isFinishing) return@launch
             syncSelectedModelUi()
-            updateUIForModelType()
-            if (!LlamaEngine.modelsExist(this, model)) {
-                Toast.makeText(this, R.string.model_not_downloaded_hint, Toast.LENGTH_SHORT).show()
-            } else if (isModelReady && loadedModelId != model.id) {
-                Toast.makeText(
-                    this,
-                    getString(R.string.model_switched_lazy, model.displayName),
-                    Toast.LENGTH_SHORT
-                ).show()
+            val models = ModelInfo.availableModelsFor(LlamaEngine.getActiveBackend())
+            val selectedId = LlamaEngine.getSelectedModel(this@MainActivity).id
+            val labels = models.map { it.displayName }
+            val popup = ListPopupWindow(this@MainActivity)
+            popup.anchorView = btnModelSelect
+            val popupAdapter = object : ArrayAdapter<String>(
+                this@MainActivity, R.layout.item_model_option, R.id.tv_option_text, labels
+            ) {
+                override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                    val view = super.getView(position, convertView, parent)
+                    view.findViewById<View>(R.id.iv_option_check).visibility =
+                        if (models[position].id == selectedId) View.VISIBLE else View.INVISIBLE
+                    return view
+                }
             }
+            popup.setAdapter(popupAdapter)
+            popup.isModal = true
+            popup.width = (resources.displayMetrics.widthPixels * 0.8f).toInt()
+            popup.setOnItemClickListener { _, _, position, _ ->
+                popup.dismiss()
+                val model = models[position]
+                if (model.id == LlamaEngine.getSelectedModel(this@MainActivity).id) {
+                    return@setOnItemClickListener
+                }
+                lifecycleScope.launch { engine.stopLocalApi() }
+                LlamaEngine.setSelectedModel(this@MainActivity, model.id)
+                syncSelectedModelUi()
+                updateUIForModelType()
+                if (!LlamaEngine.modelsExist(this@MainActivity, model)) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        R.string.model_not_downloaded_hint,
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } else if (isModelReady && loadedModelId != model.id) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        getString(R.string.model_switched_lazy, model.displayName),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+            popup.show()
         }
-        popup.show()
     }
 
     // ------------------------------------------------------------------
@@ -3938,6 +4046,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         otaUpdateCoordinator.retryPendingInstall()
+        refreshScannedModelsAsync()
         if (!::engine.isInitialized) return
         // The image model / generation parameters may have changed in the
         // configuration page while we were in the background.

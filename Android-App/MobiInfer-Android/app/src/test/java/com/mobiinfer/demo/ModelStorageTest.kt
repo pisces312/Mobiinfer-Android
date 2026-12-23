@@ -327,4 +327,38 @@ class ModelStorageTest {
         assertFalse("Orphan digest entry must be pruned on deletion", store.entries.containsKey(orphanKey))
         assertTrue("Active model digest entry must remain intact", store.entries.containsKey(activeKey))
     }
+
+    @Test
+    fun downloadsModelDirIsUsedOnlyWhenOptedInGrantedAndMounted() {
+        assertFalse(
+            ModelStorage.shouldUseDownloadsDir(
+                requestedMode = ModelPrefsStore.MODEL_STORAGE_MODE_INTERNAL,
+                accessGranted = true,
+                externalStorageMounted = true,
+            )
+        )
+        assertTrue(
+            ModelStorage.shouldUseDownloadsDir(
+                requestedMode = ModelPrefsStore.MODEL_STORAGE_MODE_DOWNLOADS,
+                accessGranted = true,
+                externalStorageMounted = true,
+            )
+        )
+        assertFalse(
+            "Missing storage permission must fall back to internal storage",
+            ModelStorage.shouldUseDownloadsDir(
+                requestedMode = ModelPrefsStore.MODEL_STORAGE_MODE_DOWNLOADS,
+                accessGranted = false,
+                externalStorageMounted = true,
+            )
+        )
+        assertFalse(
+            "Unmounted external storage must fall back to internal storage",
+            ModelStorage.shouldUseDownloadsDir(
+                requestedMode = ModelPrefsStore.MODEL_STORAGE_MODE_DOWNLOADS,
+                accessGranted = true,
+                externalStorageMounted = false,
+            )
+        )
+    }
 }

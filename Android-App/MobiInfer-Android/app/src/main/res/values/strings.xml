@@ -704,4 +704,28 @@
     <string name="xiaomi_npu_mmap_notice_title">小米设备使用提示</string>
     <string name="xiaomi_npu_mmap_notice_message">小米系统对 NPU 内存映射大小有限制，使用过程中可能会闪退。\n\n已为您默认关闭“弹性扩缩容”以提升稳定性；如仍遇到闪退，可在模型管理中适当调低内存预算或上下文长度。</string>
     <string name="xiaomi_npu_mmap_notice_ok">我知道了</string>
+
+    <!-- Personal fork: local Qwen3.5 GGUF catalog entries -->
+    <string name="model_desc_qwen35_4b">Qwen3.5-4B 本地 GGUF（Q4_K_M，约 2.7 GB），纯文本模型。将模型文件放入所选模型目录下的 gguf 文件夹即可离线使用，不提供在线下载。</string>
+    <string name="model_desc_qwen35_9b">Qwen3.5-9B 本地 GGUF（UD-Q4_K_XL，约 6.0 GB），纯文本模型。将模型文件放入所选模型目录下的 Qwen3.5-9B-GGUF 文件夹即可离线使用，不提供在线下载。</string>
+
+    <!-- Personal fork: switchable model storage directory -->
+    <string name="model_storage_location_title">模型存储目录</string>
+    <string name="model_storage_location_description">默认使用应用内部存储。切换为公共 Download/models 后，可通过 USB 或文件管理器直接放入 GGUF，应用会自动递归扫描当前模型目录下的所有 GGUF（跳过 mmproj 等辅助文件）并加入模型列表；Android 11+ 需要授予“所有文件访问权限”。切换后需重新加载模型，已下载文件不会自动迁移。</string>
+    <string name="model_storage_location_change">更改</string>
+    <string name="model_storage_location_dialog_title">选择模型存储目录</string>
+    <string name="model_storage_location_dialog_message">公共目录示例：\n/storage/emulated/0/Download/models/gguf/qwen3-5-4B-Q4_K_M.gguf\n/storage/emulated/0/Download/models/Qwen3.5-9B-GGUF/Qwen3.5-9B-UD-Q4_K_XL.gguf\n\n应用会自动递归扫描当前模型目录（最多 4 层）下的所有独立 .gguf 文件并识别为本地模型；mmproj 文件会自动作为视觉投影器关联。切换目录后请重新选择并加载模型；原目录中的文件不会自动迁移。</string>
+    <string name="model_storage_location_internal">应用内部存储</string>
+    <string name="model_storage_location_downloads">公共 Download/models</string>
+    <string name="model_storage_location_current_format">当前：%1$s\n%2$s</string>
+    <string name="model_storage_location_switched">已切换至 %1$s，正在刷新模型列表</string>
+    <string name="model_storage_location_permission_denied">未获得存储权限，仍使用应用内部存储</string>
+    <string name="model_storage_location_permission_required">需要授予“所有文件访问权限”才能使用公共 Download/models 目录</string>
+    <string name="model_storage_location_current_fallback_format">当前：%1$s（尚未授予“所有文件访问权限”，无法读取公共 Download/models）\n%2$s</string>
+    <string name="model_storage_access_prompt_title">扫描手机 Download/models 中的模型</string>
+    <string name="model_storage_access_prompt_message">MobiInfer 默认自动扫描手机 Download/models 目录下的 GGUF 模型文件。需要授予“所有文件访问权限”，授权后即可看到并选择该目录里的模型。</string>
+    <string name="model_storage_access_prompt_grant">去授权</string>
+    <string name="model_storage_access_prompt_internal">使用内部存储</string>
+    <string name="model_storage_location_unavailable">外部存储不可用，无法切换至公共 Download/models</string>
+    <string name="model_local_gguf_missing_hint">本地模型条目不提供在线下载。请将 %1$s 放到 %2$s</string>
 </resources>

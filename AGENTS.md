@@ -8,6 +8,68 @@
 - 本地测试模型：`D:\models\gguf\qwen3-5-4B-Q4_K_M.gguf`（Windows 已测通）、`D:\models\Qwen3.5-9B-GGUF\Qwen3.5-9B-UD-Q4_K_XL.gguf`。
 - Git 约定：`origin` 指向个人 fork，`upstream` 指向原仓库；commit / push 前必须先征得用户确认。
 
+## 本地不编译 native code 的构建方式
+
+- 原生库来源：官方 `IPADS-SAI/Mobiinfer-Android` v0.5.11 debug APK 的 `lib/arm64-v8a/*.so`（共 31 个，包含 Hexagon NPU、HTP skels、Vulkan 和图像生成库）。
+- 原生库存放目录（已加入 `.gitignore`，**不要提交入库**）：
+  `Android-App/MobiInfer-Android/official-release-libs/v0.5.11/arm64-v8a/`
+- 从官方 APK 重新填充目录（PowerShell）：
+
+```powershell
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$apk = 'E:\downloads\MobiInfer-Android-v0.5.11-debug.apk'
+$dst = 'D:\3rd-party-projects\Mobiinfer-Android\Android-App\MobiInfer-Android\official-release-libs\v0.5.11\arm64-v8a'
+New-Item -ItemType Directory -Force -Path $dst | Out-Null
+$zip = [IO.Compression.ZipFile]::OpenRead($apk)
+foreach ($e in $zip.Entries) {
+    if (-not $e.PSIsContainer -and $e.FullName -match '^lib/arm64-v8a/([^/]+\.so)$') {
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($e, (Join-Path $dst $Matches[1]), $true)
+    }
+}
+$zip.Dispose()
+```
+
+- 默认 `debug` 配置（直接 `:app:assembleDebug` 即使用该配置）：
+  - 仅 `arm64-v8a`；
+  - 仅打包 Hexagon HTP v81：保留 `libggml-htp-v81.so`、`libggml-htp-img-v81.so`，自动剔除 `v73/v75/v79/v85` 的 HTP/IMG skel；
+  - 启用 R8 代码裁剪但不混淆（`isMinifyEnabled = true`，`-dontobfuscate`），并保留 JNI 入口/回调符号；
+  - 不启用资源压缩（`isShrinkResources = false`）；
+  - 不执行本地 CMake/Hexagon/Vulkan native 编译。
+- 构建命令（环境变量按当前会话设置）：
+
+```powershell
+$env:JAVA_HOME = 'D:\dev\jdk-25'
+$env:ANDROID_HOME = 'D:\dev\android_sdk'
+$env:ANDROID_SDK_ROOT = 'D:\dev\android_sdk'
+Set-Location 'D:\3rd-party-projects\Mobiinfer-Android\Android-App\MobiInfer-Android'
+& 'D:\dev\gradle-9.6.1\bin\gradle.bat' :app:testDebugUnitTest :app:assembleDebug --console=plain
+```
+
+- 产物：debug 为 `Android-App/MobiInfer-Android/app/build/outputs/apk/debug/MobiInfer-Android-v0.5.11-debug.apk`；release 为 `Android-App/MobiInfer-Android/app/build/outputs/apk/release/MobiInfer-Android-v0.5.11-release.apk`（APK 文件名由 `app/build.gradle.kts` 统一加上 `rootProject.name` + 版本号 + 构建类型前缀）。
+- 临时覆盖原生库目录时可用 `-PofficialReleaseLibsDir=<包含 arm64-v8a 的根目录>`，或 `-PofficialReleaseApk=<官方 APK 路径>`（解压到 `app/build/official-release-libs`）。两者都未提供且项目本地目录不存在时，才回退到原来的本地 native 构建流程。
+
+## 正式版（release）签名
+
+- 正式版 APK 必须使用用户当前会话的 `KEY_*` 环境变量签名，`app/build.gradle.kts` 直接读取这些变量，不读 `keystore.properties`，也不硬编码口令或 keystore 路径。
+- 需要同时存在以下 4 个环境变量（`KEY_STORE_LOCATION` 不存在时回退读取 `KEY_STORE`）：
+
+  | 环境变量 | 用途 |
+  |---|---|
+  | `KEY_STORE_LOCATION`（或 `KEY_STORE`） | 仓库外 release keystore 的绝对路径 |
+  | `KEY_STORE_PASSWORD` | keystore 口令 |
+  | `KEY_ALIAS` | 密钥别名 |
+  | `KEY_PASSWORD` | 密钥口令 |
+
+- 严禁将口令、keystore 文件写入本仓库或文档，也不要在日志/回复中打印环境变量的值；本文件只记录变量名。
+- 同一进程中设置好变量后构建正式版：
+
+```powershell
+Set-Location 'D:\3rd-party-projects\Mobiinfer-Android\Android-App\MobiInfer-Android'
+& 'D:\dev\gradle-9.6.1\bin\gradle.bat' :app:assembleRelease --console=plain
+```
+
+- 正式版产物：`Android-App/MobiInfer-Android/app/build/outputs/apk/release/MobiInfer-Android-v0.5.11-release.apk`。交付前必须用 `apksigner verify --verbose --print-certs <apk>` 验签（`D:\dev\android_sdk\build-tools\37.0.0\apksigner.bat`），确认 `Verifies` 且签名证书为用户 release 证书；若任一变量缺失，Gradle 会静默产出未签名 APK，此时不能作为正式版交付。
+
 ---
 
 # Instructions for llama.cpp-omni

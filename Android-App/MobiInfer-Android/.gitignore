@@ -26,6 +26,9 @@ app/.cxx/
 # Native libs produced by the buildGgmlCpu_v86 task (built per-machine).
 app/src/main/jniLibs/
 
+# Official release APK .so files, copied locally for no-native builds (not tracked).
+official-release-libs/
+
 *.gguf
 *.bin
 

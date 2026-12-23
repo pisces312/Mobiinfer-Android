@@ -1,3 +1,5 @@
+import java.util.zip.ZipFile
+
 plugins {
     alias(libs.plugins.android.application)
 }
@@ -66,6 +68,79 @@ val hexagonSdkRoot = System.getenv("HEXAGON_SDK_ROOT")?.trim()?.takeIf { it.isNo
     }
 }
 
+// Reuse every arm64-v8a .so from an official release APK instead of rebuilding
+// native code locally. This keeps the official NPU (Hexagon) / Vulkan / image
+// generation stack intact without installing the Hexagon SDK on this machine.
+//
+// Lookup order:
+//   1. -PofficialReleaseLibsDir=<root containing arm64-v8a/*.so>
+//   2. -PofficialReleaseApk=<official APK> -> extract into build/official-release-libs
+//   3. Project-local official-release-libs/v0.5.11/arm64-v8a/*.so (not tracked in git)
+//   4. Fallback to the legacy local native CMake build
+val officialReleaseVersion = "v0.5.11"
+val officialReleaseApkPath: String? =
+    (project.findProperty("officialReleaseApk") as String?)?.trim()?.takeIf { it.isNotEmpty() }
+val officialReleaseLibsDirProp: String? =
+    (project.findProperty("officialReleaseLibsDir") as String?)?.trim()?.takeIf { it.isNotEmpty() }
+val projectOfficialReleaseRoot = rootProject.file("official-release-libs/$officialReleaseVersion")
+val projectOfficialReleaseAbiDir = File(projectOfficialReleaseRoot, "arm64-v8a")
+val extractedOfficialRoot = layout.buildDirectory.dir("official-release-libs").get().asFile
+val projectOfficialLibsPresent: Boolean = run {
+    val files = projectOfficialReleaseAbiDir.listFiles { f -> f.isFile && f.name.endsWith(".so") }
+    !files.isNullOrEmpty()
+}
+val explicitOfficialReleaseRoot: File? = officialReleaseLibsDirProp?.let { raw ->
+    val dir = rootProject.file(raw)
+    require(File(dir, "arm64-v8a").isDirectory) {
+        "officialReleaseLibsDir must contain arm64-v8a/*.so: ${dir.absolutePath}"
+    }
+    dir
+}
+if (officialReleaseApkPath != null && explicitOfficialReleaseRoot == null) {
+    val apkFile = file(officialReleaseApkPath)
+    require(apkFile.isFile) {
+        "officialReleaseApk does not exist: ${apkFile.absolutePath}"
+    }
+}
+val officialReleaseRoot: File? = when {
+    explicitOfficialReleaseRoot != null -> explicitOfficialReleaseRoot
+    officialReleaseApkPath != null -> extractedOfficialRoot
+    projectOfficialLibsPresent -> projectOfficialReleaseRoot
+    else -> null
+}
+val useOfficialReleaseLibs: Boolean = officialReleaseRoot != null
+val useExtractedOfficialApk: Boolean =
+    officialReleaseApkPath != null && explicitOfficialReleaseRoot == null
+val debugFilteredOfficialRoot = layout.buildDirectory.dir("official-release-libs-v81").get().asFile
+
+// Release signing reads only the user's KEY_* environment variables:
+//   KEY_STORE_LOCATION (fallback: KEY_STORE), KEY_STORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD
+// Never hardcode or commit credentials/keystore files. If any variable or the
+// keystore file is missing, release builds fall back to an unsigned APK.
+val signingEnv: (String) -> String? = { name ->
+    providers.environmentVariable(name).orNull?.takeIf { it.isNotBlank() }
+}
+val releaseSigningStoreFile: File? =
+    (signingEnv("KEY_STORE_LOCATION") ?: signingEnv("KEY_STORE"))?.let { file(it) }
+val releaseSigningStorePassword = signingEnv("KEY_STORE_PASSWORD")
+val releaseSigningKeyAlias = signingEnv("KEY_ALIAS")
+val releaseSigningKeyPassword = signingEnv("KEY_PASSWORD")
+val hasReleaseSigningConfig =
+    releaseSigningStoreFile?.isFile == true &&
+        releaseSigningStorePassword != null &&
+        releaseSigningKeyAlias != null &&
+        releaseSigningKeyPassword != null
+when {
+    explicitOfficialReleaseRoot != null ->
+        logger.lifecycle("Using official release native libraries from ${explicitOfficialReleaseRoot.absolutePath}")
+    useExtractedOfficialApk ->
+        logger.lifecycle("Using native libraries extracted from official release APK: ${officialReleaseApkPath}")
+    useOfficialReleaseLibs ->
+        logger.lifecycle("Using project-local official release native libraries from ${projectOfficialReleaseRoot.absolutePath}")
+    else ->
+        logger.lifecycle("No official release libraries found; falling back to local native build")
+}
+
 android {
     namespace = "com.mobiinfer.demo"
     compileSdk {
@@ -74,6 +149,15 @@ android {
         }
     }
     ndkVersion = "27.0.12077973"
+
+    if (useOfficialReleaseLibs) {
+        // Main has no native sources of its own when reusing official libs.
+        sourceSets.getByName("main").jniLibs.setSrcDirs(emptyList<File>())
+        // Default debug APK: arm64-v8a + Hexagon HTP v81 only (staged by prepareDebugOfficialLibs).
+        sourceSets.getByName("debug").jniLibs.setSrcDirs(listOf(debugFilteredOfficialRoot))
+        // Release keeps the full official library set when official libs are in use.
+        sourceSets.getByName("release").jniLibs.setSrcDirs(listOf(officialReleaseRoot!!))
+    }
 
     defaultConfig {
         // `namespace` stays as the Kotlin package (it only names the generated R
@@ -106,9 +190,10 @@ android {
             abiFilters.add("arm64-v8a")
         }
 
-        externalNativeBuild {
-            cmake {
-                arguments += "-DCMAKE_BUILD_TYPE=Release"
+        if (!useOfficialReleaseLibs) {
+            externalNativeBuild {
+                cmake {
+                    arguments += "-DCMAKE_BUILD_TYPE=Release"
                 arguments += "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON"
                 arguments += "-DCMAKE_JOB_POOLS=compile=$nativeBuildJobs;link=1"
                 arguments += "-DCMAKE_JOB_POOL_COMPILE=compile"
@@ -215,20 +300,20 @@ android {
                 }
             }
         }
+        }
     }
 
-    // Release signing config. Credentials live in ~/.gradle/gradle.properties
-    // (outside any git repo, only readable by your local mac account).
-    // If those properties aren't set the release build still works but produces
-    // an unsigned apk - useful e.g. on CI without secrets.
+    // Release signing config. Credentials come from the user's KEY_* environment
+    // variables (see the top-level signingEnv block); no keystore.properties or
+    // hardcoded paths/passwords. If they are absent the release build still works
+    // but produces an unsigned apk, which is useful on CI without secrets.
     signingConfigs {
         create("release") {
-            val keystorePath = providers.gradleProperty("MINICPMV_KEYSTORE").orNull
-            if (!keystorePath.isNullOrBlank()) {
-                storeFile = file(keystorePath)
-                storePassword = providers.gradleProperty("MINICPMV_KEYSTORE_PASSWORD").orNull
-                keyAlias = providers.gradleProperty("MINICPMV_KEY_ALIAS").orNull
-                keyPassword = providers.gradleProperty("MINICPMV_KEY_PASSWORD").orNull
+            if (hasReleaseSigningConfig) {
+                storeFile = releaseSigningStoreFile
+                storePassword = releaseSigningStorePassword
+                keyAlias = releaseSigningKeyAlias
+                keyPassword = releaseSigningKeyPassword
             }
             // minSdk is 24, so v2 alone would be enough for every device this
             // ships to - but the release that came before this one was signed
@@ -250,6 +335,15 @@ android {
             // Debug builds ship on their own update channel (see update.json's
             // "debug" block); the suffix keeps them distinguishable on-device.
             versionNameSuffix = "-debug"
+            // Default debug APK: R8 code shrinking only; do not shrink resources
+            // and keep readable/JNI-safe names (see proguard-rules-debug.pro).
+            isMinifyEnabled = true
+            isShrinkResources = false
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+                "proguard-rules-debug.pro",
+            )
         }
         release {
             // Keep ProGuard/R8 disabled: the app calls native JNI symbols and
@@ -261,12 +355,11 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Only attach the signing config when the keystore actually exists,
-            // so contributors without the secret can still run :assembleRelease
-            // (it'll produce an unsigned apk in that case).
-            val signingCfg = signingConfigs.getByName("release")
-            if (signingCfg.storeFile?.exists() == true) {
-                signingConfig = signingCfg
+            // Attach signing only when all KEY_* env vars and the keystore file
+            // are present, so contributors without secrets can still run
+            // :assembleRelease (it produces an unsigned apk in that case).
+            if (hasReleaseSigningConfig) {
+                signingConfig = signingConfigs.getByName("release")
             }
         }
     }
@@ -274,10 +367,12 @@ android {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
     }
-    externalNativeBuild {
-        cmake {
-            path = file("src/main/cpp/CMakeLists.txt")
-            version = "4.1.2"
+    if (!useOfficialReleaseLibs) {
+        externalNativeBuild {
+            cmake {
+                path = file("src/main/cpp/CMakeLists.txt")
+                version = "4.1.2"
+            }
         }
     }
     buildFeatures {
@@ -292,7 +387,9 @@ android {
     packaging {
         jniLibs {
             // SDK builds stage these in src/main/jniLibs, which survives clean.
-            if (hexagonSdkRoot == null) {
+            // When using official release APK libs, keep the official Hexagon /
+            // image-generation libraries even though no SDK is installed locally.
+            if (!useOfficialReleaseLibs && hexagonSdkRoot == null) {
                 excludes.addAll(listOf(
                     "**/libggml-htp-*.so", "**/libggml-hexagon.so",
                     "**/libimagegen.so", "**/libstable-diffusion.so",
@@ -306,6 +403,22 @@ android {
             // exist inside the APK and the DSP loader fails with
             // AEE_EUNABLETOLOAD (0x80000406). Force extraction.
             useLegacyPackaging = true
+        }
+    }
+}
+
+// Prefix both APK outputs with the project name so debug/release artifacts are
+// easy to identify outside the build directory:
+//   MobiInfer-Android-v0.5.11-debug.apk
+//   MobiInfer-Android-v0.5.11-release.apk
+androidComponents {
+    onVariants { variant ->
+        val baseVersion = android.defaultConfig.versionName ?: "0.0.0"
+        variant.outputs.forEach { output ->
+            val apkFileName = "${rootProject.name}-v${baseVersion}-${variant.buildType}.apk"
+            (output as com.android.build.api.variant.impl.VariantOutputImpl)
+                .outputFileName
+                .set(apkFileName)
         }
     }
 }
@@ -384,6 +497,13 @@ tasks.register("buildGgmlCpu_v86") {
             "-S", file("src/main/cpp").absolutePath,
             "-B", bd.absolutePath,
         )
+        if (System.getProperty("os.name").orEmpty().lowercase().contains("win")) {
+            // Windows CMake defaults to NMake unless Visual Studio env is loaded.
+            // Use the Ninja bundled with the Android SDK CMake package instead.
+            v86Args += "-G"
+            v86Args += "Ninja"
+            v86Args += "-DCMAKE_MAKE_PROGRAM=$sdkRoot/cmake/4.1.2/bin/ninja.exe"
+        }
         if (ccacheExecutable != null) {
             v86Args += "-DGGML_CCACHE=ON"
             v86Args += "-DCMAKE_C_COMPILER_LAUNCHER=$ccacheExecutable"
@@ -653,10 +773,108 @@ val stageOpenMP = tasks.register("stageOpenMP") {
     }
 }
 
+val extractOfficialReleaseLibs = tasks.register("extractOfficialReleaseLibs") {
+    group = "build setup"
+    description = "Extract arm64-v8a .so files from the official release APK into build/official-release-libs"
+    val apkPath = officialReleaseApkPath
+    if (apkPath != null) {
+        inputs.file(apkPath)
+    }
+    val outRoot = extractedOfficialRoot
+    outputs.dir(outRoot)
+
+    doLast {
+        val path = apkPath ?: error("Pass -PofficialReleaseApk=<path-to-official-release.apk>")
+        val apk = file(path)
+        require(apk.isFile) { "Official release APK not found: ${apk.absolutePath}" }
+        outRoot.deleteRecursively()
+        val outAbi = File(outRoot, "arm64-v8a").apply { mkdirs() }
+        var count = 0
+        ZipFile(apk).use { zip ->
+            zip.entries().asSequence()
+                .filter {
+                    !it.isDirectory &&
+                        it.name.startsWith("lib/arm64-v8a/") &&
+                        it.name.endsWith(".so")
+                }
+                .forEach { entry ->
+                    val outFile = File(outAbi, entry.name.substringAfterLast('/'))
+                    zip.getInputStream(entry).use { input ->
+                        outFile.outputStream().use { output -> input.copyTo(output) }
+                    }
+                    count++
+                }
+        }
+        require(count > 0) { "No lib/arm64-v8a/*.so entries found in ${apk.absolutePath}" }
+        logger.lifecycle("Extracted $count arm64-v8a native libraries from ${apk.absolutePath} to ${outAbi.absolutePath}")
+    }
+}
+
+// Default debug packaging profile: arm64-v8a + HTP v81 only. The official
+// library directory keeps every HTP arch for release/other profiles; this
+// staging task drops the other HTP skels so the default debug APK is smaller.
+val prepareDebugOfficialLibs = tasks.register("prepareDebugOfficialLibs") {
+    group = "build setup"
+    description = "Stage arm64-v8a official libraries with only Hexagon HTP v81 skels for the default debug APK"
+    val srcRoot = officialReleaseRoot
+    if (srcRoot != null) {
+        inputs.property("officialReleaseRoot", srcRoot.absolutePath)
+        if (!useExtractedOfficialApk) {
+            inputs.dir(File(srcRoot, "arm64-v8a"))
+        }
+    }
+    val outRoot = debugFilteredOfficialRoot
+    outputs.dir(outRoot)
+
+    doLast {
+        val root = srcRoot ?: error("No official release libraries configured")
+        val srcAbi = File(root, "arm64-v8a")
+        require(srcAbi.isDirectory) { "Missing arm64-v8a native library directory: ${srcAbi.absolutePath}" }
+        val outAbi = File(outRoot, "arm64-v8a")
+        outAbi.deleteRecursively()
+        outAbi.mkdirs()
+        val htpRegex = Regex("libggml-htp-(?:img-)?(v\\d+)\\.so")
+        var kept = 0
+        var skipped = 0
+        srcAbi.listFiles { f -> f.isFile && f.name.endsWith(".so") }
+            ?.sortedBy { it.name }
+            ?.forEach { src ->
+                val arch = htpRegex.matchEntire(src.name)?.groupValues?.get(1)
+                if (arch != null && arch != "v81") {
+                    skipped++
+                    return@forEach
+                }
+                src.copyTo(File(outAbi, src.name), overwrite = true)
+                kept++
+            }
+        require(kept > 0) { "No .so files found under ${srcAbi.absolutePath}" }
+        require(File(outAbi, "libggml-htp-v81.so").isFile) {
+            "Missing libggml-htp-v81.so under ${srcAbi.absolutePath}"
+        }
+        logger.lifecycle(
+            "Staged $kept arm64-v8a libraries for debug (HTP v81 only; skipped $skipped other HTP skels) to ${outAbi.absolutePath}"
+        )
+    }
+}
+
 afterEvaluate {
     listOf("Debug", "Release").forEach { buildType ->
-        tasks.findByName("merge${buildType}JniLibFolders")?.dependsOn("buildGgmlCpu_v86")
-        tasks.findByName("merge${buildType}JniLibFolders")?.dependsOn("buildHtpSkels")
-        tasks.findByName("merge${buildType}JniLibFolders")?.dependsOn(buildImageGen, stageOpenMP)
+        if (useOfficialReleaseLibs) {
+            if (useExtractedOfficialApk) {
+                tasks.findByName("merge${buildType}JniLibFolders")?.dependsOn(extractOfficialReleaseLibs)
+                tasks.findByName("merge${buildType}NativeLibs")?.dependsOn(extractOfficialReleaseLibs)
+            }
+        } else {
+            tasks.findByName("merge${buildType}JniLibFolders")?.dependsOn("buildGgmlCpu_v86")
+            tasks.findByName("merge${buildType}JniLibFolders")?.dependsOn("buildHtpSkels")
+            tasks.findByName("merge${buildType}JniLibFolders")?.dependsOn(buildImageGen, stageOpenMP)
+        }
+    }
+    if (useOfficialReleaseLibs) {
+        if (useExtractedOfficialApk) {
+            prepareDebugOfficialLibs.configure { dependsOn(extractOfficialReleaseLibs) }
+        }
+        tasks.findByName("mergeDebugJniLibFolders")?.dependsOn(prepareDebugOfficialLibs)
+        tasks.findByName("mergeDebugNativeLibs")?.dependsOn(prepareDebugOfficialLibs)
     }
 }
