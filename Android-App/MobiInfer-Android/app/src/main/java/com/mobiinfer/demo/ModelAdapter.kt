@@ -146,17 +146,9 @@ class ModelAdapter(
         val density = ctx.resources.displayMetrics.density
 
         holder.boundModelId = activeTier.id
-        val isLocalPresent = ModelFamilyGroup.isRowLocallyPresent(ui.state, ui.running)
         holder.tvName.text = group.title
-        holder.tvName.setTypeface(
-            Typeface.create("sans-serif-medium", if (isLocalPresent) Typeface.BOLD else Typeface.NORMAL)
-        )
-        holder.tvName.setTextColor(
-            ContextCompat.getColor(
-                ctx,
-                if (isLocalPresent) R.color.on_primary_container else R.color.settings_text_primary,
-            )
-        )
+        holder.tvName.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL))
+        holder.tvName.setTextColor(ContextCompat.getColor(ctx, R.color.settings_text_primary))
         val badge = group.backendBadge
         if (badge != null) {
             holder.tvBackendBadge.text = badge
@@ -176,21 +168,17 @@ class ModelAdapter(
 
         val isSelected = activeTier.id == currentSelectedId
         holder.card.isSelected = isSelected
-        val bgRes = when {
-            isSelected -> R.color.settings_card_selected_surface
-            isLocalPresent -> R.color.primary_container
-            else -> R.color.settings_card_surface
+        val bgRes = if (isSelected) {
+            R.color.settings_card_selected_surface
+        } else {
+            R.color.settings_card_surface
         }
-        val strokeRes = if (isSelected || isLocalPresent) {
+        val strokeRes = if (isSelected) {
             R.color.primary
         } else {
             R.color.settings_card_stroke
         }
-        val strokeDp = when {
-            isSelected -> 1.8f
-            isLocalPresent -> 1.5f
-            else -> 1f
-        }
+        val strokeDp = if (isSelected) 1.8f else 1f
         holder.card.setCardBackgroundColor(ContextCompat.getColor(ctx, bgRes))
         holder.card.strokeColor = ContextCompat.getColor(ctx, strokeRes)
         holder.card.strokeWidth = (strokeDp * density).toInt().coerceAtLeast(1)
@@ -281,14 +269,11 @@ class ModelAdapter(
         holder.tvState.setTypeface(
             Typeface.create(
                 Typeface.defaultFromStyle(Typeface.NORMAL),
-                if (isLocalPresent) Typeface.BOLD else Typeface.NORMAL,
+                Typeface.NORMAL,
             )
         )
         holder.tvState.setTextColor(
-            ContextCompat.getColor(
-                ctx,
-                if (isLocalPresent) R.color.primary else R.color.settings_text_secondary,
-            )
+            ContextCompat.getColor(ctx, R.color.settings_text_secondary)
         )
 
         holder.itemView.setOnClickListener {
