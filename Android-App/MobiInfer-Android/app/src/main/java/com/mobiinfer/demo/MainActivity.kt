@@ -3,6 +3,7 @@ package com.mobiinfer.demo
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Typeface
 import android.net.Uri
@@ -40,6 +41,7 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.appbar.AppBarLayout
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.color.MaterialColors
 import com.google.android.material.progressindicator.CircularProgressIndicator
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import com.google.android.material.textfield.TextInputEditText
@@ -84,6 +86,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnRemoveImage: ImageButton
     private lateinit var btnModelManager: ImageButton
     private lateinit var btnModelSelect: ImageButton
+    private lateinit var btnModelPower: ImageButton
+    private lateinit var modelRuntimeController: ModelRuntimeController
+    private var modelRuntimeObserverJob: Job? = null
     private lateinit var cardInputBar: View
     private lateinit var appBarLayout: AppBarLayout
     private lateinit var tvTitle: TextView
@@ -590,6 +595,8 @@ class MainActivity : AppCompatActivity() {
         btnRemoveImage = findViewById(R.id.btn_remove_image)
         btnModelManager = findViewById(R.id.btn_model_manager)
         btnModelSelect = findViewById(R.id.btn_model_select)
+        btnModelPower = findViewById(R.id.btn_model_power)
+        modelRuntimeController = ModelRuntimeController.getInstance(applicationContext)
         cardInputBar = findViewById(R.id.card_input_bar)
         appBarLayout = findViewById(R.id.appBarLayout)
         tvTitle = findViewById(R.id.tv_title)
@@ -610,6 +617,180 @@ class MainActivity : AppCompatActivity() {
         )
         drawerLayout = findViewById(R.id.drawer_layout)
         recyclerConversations = findViewById(R.id.recycler_conversations)
+    }
+
+    private fun refreshModelPowerButton() {
+        if (!::btnModelPower.isInitialized || !::modelRuntimeController.isInitialized || !::engine.isInitialized) return
+        val target = LlamaEngine.getSelectedModel(applicationContext)
+        val input = modelRuntimeController.policyInput(target)
+        val state = ModelRuntimeTogglePolicy.uiState(input)
+        btnModelPower.visibility = if (state == ModelRuntimeTogglePolicy.ToggleUiState.HIDDEN) View.GONE else View.VISIBLE
+        val neutralTint = MaterialColors.getColor(
+            btnModelPower,
+            com.google.android.material.R.attr.colorOnSurfaceVariant,
+        )
+        when (state) {
+            ModelRuntimeTogglePolicy.ToggleUiState.START_IDLE -> {
+                btnModelPower.isEnabled = true
+                btnModelPower.alpha = 1f
+                btnModelPower.imageTintList = ColorStateList.valueOf(neutralTint)
+                btnModelPower.contentDescription = getString(R.string.model_power_start)
+            }
+            ModelRuntimeTogglePolicy.ToggleUiState.RETRY -> {
+                btnModelPower.isEnabled = true
+                btnModelPower.alpha = 1f
+                btnModelPower.imageTintList = ColorStateList.valueOf(
+                    ContextCompat.getColor(this, R.color.monitor_dot_error),
+                )
+                btnModelPower.contentDescription = getString(R.string.model_power_start)
+            }
+            ModelRuntimeTogglePolicy.ToggleUiState.STARTED -> {
+                btnModelPower.isEnabled = true
+                btnModelPower.alpha = 1f
+                btnModelPower.imageTintList = ColorStateList.valueOf(
+                    MaterialColors.getColor(btnModelPower, com.google.android.material.R.attr.colorPrimary),
+                )
+                btnModelPower.contentDescription = getString(R.string.model_power_stop)
+            }
+            ModelRuntimeTogglePolicy.ToggleUiState.STARTING -> {
+                btnModelPower.isEnabled = false
+                btnModelPower.alpha = 0.45f
+                btnModelPower.imageTintList = ColorStateList.valueOf(neutralTint)
+                btnModelPower.contentDescription = getString(R.string.model_power_starting)
+            }
+            ModelRuntimeTogglePolicy.ToggleUiState.STOPPING -> {
+                btnModelPower.isEnabled = false
+                btnModelPower.alpha = 0.45f
+                btnModelPower.imageTintList = ColorStateList.valueOf(neutralTint)
+                btnModelPower.contentDescription = getString(R.string.model_power_stopping)
+            }
+            ModelRuntimeTogglePolicy.ToggleUiState.HIDDEN -> Unit
+        }
+    }
+
+    private fun onModelPowerClicked() {
+        if (!::modelRuntimeController.isInitialized || modelRuntimeController.isOperationInProgress) return
+        val input = modelRuntimeController.policyInput(LlamaEngine.getSelectedModel(applicationContext))
+        when (ModelRuntimeTogglePolicy.clickAction(input)) {
+            ModelRuntimeTogglePolicy.ClickAction.START -> startSelectedModelManually()
+            ModelRuntimeTogglePolicy.ClickAction.STOP_DIRECT -> stopSelectedModelManually()
+            ModelRuntimeTogglePolicy.ClickAction.STOP_CONFIRM -> showModelStopConfirmDialog {
+                stopSelectedModelManually()
+            }
+            ModelRuntimeTogglePolicy.ClickAction.NONE -> Unit
+        }
+    }
+
+    private fun startSelectedModelManually() {
+        val target = LlamaEngine.getSelectedModel(applicationContext)
+        if (target.isImage || target.isTts) return
+        refreshModelPowerButton()
+        lifecycleScope.launch {
+            val result = modelRuntimeController.ensureModelStarted(target)
+            // Observer's ModelReady branch normally runs this; the call is idempotent via claimSettingsChatSetup().
+            prepareChatAfterSettingsLoad()
+            when (result.outcome) {
+                ModelRuntimeController.StartOutcome.STARTED -> {
+                    Toast.makeText(
+                        this@MainActivity,
+                        getString(R.string.model_power_started_toast, result.modelName),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+                ModelRuntimeController.StartOutcome.ALREADY_READY -> {
+                    Toast.makeText(
+                        this@MainActivity,
+                        R.string.model_power_already_running_toast,
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+                ModelRuntimeController.StartOutcome.FILES_MISSING -> showModelNotDownloadedForPowerDialog()
+                ModelRuntimeController.StartOutcome.BUSY -> {
+                    Toast.makeText(
+                        this@MainActivity,
+                        R.string.model_power_engine_busy,
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+                ModelRuntimeController.StartOutcome.UNSUPPORTED_MODEL -> Unit
+                ModelRuntimeController.StartOutcome.FAILED -> {
+                    val cause = result.error ?: IllegalStateException("Failed to start model")
+                    showChatModelLoadError(if (cause is Exception) cause else RuntimeException(cause))
+                }
+            }
+            refreshModelPowerButton()
+        }
+    }
+
+    private fun stopSelectedModelManually() {
+        refreshModelPowerButton()
+        lifecycleScope.launch {
+            // Cancel UI stream/draw jobs first (same path used when switching conversations),
+            // keeping conversation history in ConversationStore for the next lazy auto-start.
+            cancelActiveGeneration()
+            cancelImageJob()
+            showLoading(true, R.string.model_power_stopping)
+            try {
+                val result = modelRuntimeController.stopModel()
+                when (result.outcome) {
+                    ModelRuntimeController.StopOutcome.STOPPED,
+                    ModelRuntimeController.StopOutcome.ALREADY_STOPPED -> {
+                        Toast.makeText(
+                            this@MainActivity,
+                            R.string.model_power_stopped_toast,
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                    ModelRuntimeController.StopOutcome.TIMED_OUT,
+                    ModelRuntimeController.StopOutcome.FAILED -> {
+                        Toast.makeText(
+                            this@MainActivity,
+                            R.string.model_power_stop_failed_toast,
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+            } finally {
+                showLoading(false)
+                refreshModelPowerButton()
+            }
+        }
+    }
+
+    private fun showModelStopConfirmDialog(onConfirm: () -> Unit) {
+        val input = modelRuntimeController.policyInput(LlamaEngine.getSelectedModel(applicationContext))
+        AlertDialog.Builder(this)
+            .setTitle(R.string.model_power_stop_confirm_title)
+            .setMessage(buildModelStopConfirmMessage(input))
+            .setPositiveButton(R.string.local_api_stop) { _, _ -> onConfirm() }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun buildModelStopConfirmMessage(input: ModelRuntimeTogglePolicy.Input): CharSequence {
+        val generating = input.engineState in setOf(
+            ModelRuntimeTogglePolicy.RuntimeStateKind.PROCESSING_SYSTEM_PROMPT,
+            ModelRuntimeTogglePolicy.RuntimeStateKind.PROCESSING_USER_PROMPT,
+            ModelRuntimeTogglePolicy.RuntimeStateKind.PREFILLING_IMAGE,
+            ModelRuntimeTogglePolicy.RuntimeStateKind.GENERATING,
+        )
+        val parts = mutableListOf<String>()
+        if (generating) parts.add(getString(R.string.model_power_stop_confirm_generation))
+        if (input.externalApiRunning) parts.add(getString(R.string.model_power_stop_confirm_api))
+        if (parts.isEmpty()) parts.add(getString(R.string.model_power_stop_confirm_generic))
+        return parts.joinToString("\n")
+    }
+
+    private fun showModelNotDownloadedForPowerDialog() {
+        AlertDialog.Builder(this)
+            .setTitle(R.string.model_power_files_missing_title)
+            .setMessage(R.string.model_power_files_missing)
+            .setPositiveButton(R.string.model_management) { _, _ ->
+                navigatingInternalActivity = true
+                startActivity(Intent(this, ModelManagerActivity::class.java))
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
     }
 
     private fun showLoading(show: Boolean, textRes: Int = R.string.status_loading) {
@@ -1161,6 +1342,7 @@ class MainActivity : AppCompatActivity() {
         btnSend.setOnClickListener { if (isBusy()) explainBusy() else handleUserInput() }
         tvTitleModel.setOnClickListener { showModelSelector() }
         btnModelSelect.setOnClickListener { showModelSelector() }
+        btnModelPower.setOnClickListener { onModelPowerClicked() }
         btnModelManager.setOnClickListener {
             navigatingInternalActivity = true
             startActivity(Intent(this, ModelManagerActivity::class.java))
@@ -1448,6 +1630,15 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+        modelRuntimeObserverJob?.cancel()
+        modelRuntimeObserverJob = lifecycleScope.launch {
+            combine(
+                modelRuntimeController.operationFlow,
+                engine.localApiRunningInfoFlow,
+            ) { _, _ -> Unit }.collect {
+                refreshModelPowerButton()
+            }
+        }
         engineStateObserverJob?.cancel()
         engineStateObserverJob = lifecycleScope.launch {
             engine.state.collect { state ->
@@ -1477,7 +1668,12 @@ class MainActivity : AppCompatActivity() {
                         // chat visible and let the bubble's own status line
                         // report it, instead of covering the new picture with a
                         // full-screen spinner.
-                        if (!isInlineModelLoad && !isQuietReload) showLoading(true)
+                        if (!isInlineModelLoad && !isQuietReload) {
+                            val startingText = if (modelRuntimeController.operationFlow.value ==
+                                ModelRuntimeTogglePolicy.Operation.STARTING
+                            ) R.string.model_power_starting else R.string.status_loading
+                            showLoading(true, startingText)
+                        }
                     }
                     is LlamaState.ModelReady -> {
                         isModelReady = true
@@ -1552,6 +1748,7 @@ class MainActivity : AppCompatActivity() {
                         enableTextInput()
                     }
                 }
+                refreshModelPowerButton()
             }
         }
     }
@@ -1605,13 +1802,16 @@ class MainActivity : AppCompatActivity() {
             isLoadingConversation ||
             isInlineModelLoad ||
             isQuietReload ||
-            isDefaultModelLoad
+            isDefaultModelLoad ||
+            (::modelRuntimeController.isInitialized && modelRuntimeController.isOperationInProgress)
 
     /** Says why a send was not accepted instead of swallowing it. */
     private fun explainBusy() {
         val text = when {
             imageJob?.isActive == true -> getString(R.string.image_generating)
-            isInlineModelLoad -> getString(R.string.model_loading_in_progress)
+            isInlineModelLoad ||
+                (::modelRuntimeController.isInitialized && modelRuntimeController.isOperationInProgress) ->
+                getString(R.string.model_loading_in_progress)
             imagePrefillJob?.isActive == true -> getString(R.string.status_prefilling_image)
             isProcessingVideo -> getString(R.string.toast_wait_video)
             else -> getString(R.string.thinking_in_progress)
@@ -1858,7 +2058,9 @@ class MainActivity : AppCompatActivity() {
             beginModelFlow(prompt, requestOverride)
             return
         }
-        if (isInlineDownloading || isInlineModelLoad) {
+        if (isInlineDownloading || isInlineModelLoad ||
+            (::modelRuntimeController.isInitialized && modelRuntimeController.isOperationInProgress)
+        ) {
             Toast.makeText(this, R.string.toast_please_wait_model, Toast.LENGTH_SHORT).show()
             return
         }
@@ -3144,7 +3346,9 @@ class MainActivity : AppCompatActivity() {
         imageRequest: ImageRequest? = null,
         attachedDoc: DocumentTextExtractor.ExtractedDocument? = null
     ) {
-        if (isInlineDownloading || isInlineModelLoad) {
+        if (isInlineDownloading || isInlineModelLoad ||
+            (::modelRuntimeController.isInitialized && modelRuntimeController.isOperationInProgress)
+        ) {
             Toast.makeText(this, R.string.toast_please_wait_model, Toast.LENGTH_SHORT).show()
             return
         }
@@ -3501,15 +3705,17 @@ class MainActivity : AppCompatActivity() {
                 // A different model may still be loaded (selection is lazy), or a
                 // previous generation/load may have left the engine in Error with
                 // native resources still held. Drop them before loading fresh.
-                if (isModelReady ||
-                    engine.state.value is LlamaState.ModelReady ||
-                    engine.state.value is LlamaState.Error
-                ) {
-                    runCatching { engine.unloadModel() }
+                modelRuntimeController.withExclusiveRuntime {
+                    if (isModelReady ||
+                        engine.state.value is LlamaState.ModelReady ||
+                        engine.state.value is LlamaState.Error
+                    ) {
+                        runCatching { engine.unloadModel() }
+                    }
                     isModelReady = false
+                    val mmprojArg = mmprojFile?.takeIf { it.exists() }?.absolutePath
+                    engine.loadModel(ggufFile.absolutePath, mmprojArg)
                 }
-                val mmprojArg = mmprojFile?.takeIf { it.exists() }?.absolutePath
-                engine.loadModel(ggufFile.absolutePath, mmprojArg)
                 applyChatSystemPrompt()
 
                 // The lazy (re)load starts from an empty context. Replay the

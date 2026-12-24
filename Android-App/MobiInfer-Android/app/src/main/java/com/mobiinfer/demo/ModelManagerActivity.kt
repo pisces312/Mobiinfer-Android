@@ -18,9 +18,11 @@ import android.os.Environment
 import android.os.PersistableBundle
 import android.provider.Settings
 import android.util.Log
+import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -47,6 +49,7 @@ import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.materialswitch.MaterialSwitch
+import com.google.android.material.progressindicator.CircularProgressIndicator
 import com.google.android.material.slider.Slider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
@@ -101,6 +104,10 @@ class ModelManagerActivity : AppCompatActivity() {
     private val residualAdapterStates = HashMap<String, ResidualAdapterFamilyUi>()
     private var benchmarkJob: Job? = null
     private var benchmarkDialog: AlertDialog? = null
+    private lateinit var modelRuntimeController: ModelRuntimeController
+    private lateinit var tvModelRuntimeState: TextView
+    private lateinit var btnModelRuntimeToggle: MaterialButton
+    private var modelRuntimeBusyDialog: AlertDialog? = null
     private var logViewerDialog: AlertDialog? = null
     private var orphanedStorageDialog: AlertDialog? = null
     private var localApiConfigDialog: AlertDialog? = null
@@ -214,6 +221,7 @@ class ModelManagerActivity : AppCompatActivity() {
         tvImageScaleValue = findViewById(R.id.tv_image_scale_value)
 
         engine = LlamaEngine.getInstance(applicationContext)
+        modelRuntimeController = ModelRuntimeController.getInstance(applicationContext)
 
         setupLocalApiSettings()
         setupModelList()
@@ -229,6 +237,7 @@ class ModelManagerActivity : AppCompatActivity() {
         setupImageParameters()
         setupAdvancedAccordion()
         setupRuntimeLogs()
+        setupModelRuntimeToggle()
         setupDebugLogs()
 
         val probed = LlamaEngine.isBackendProbed()
@@ -622,7 +631,7 @@ class ModelManagerActivity : AppCompatActivity() {
         findViewById<View>(R.id.local_api_copy_config).isVisible = running
         findViewById<MaterialButton>(R.id.local_api_action).apply {
             setText(if (running) R.string.local_api_stop else R.string.local_api_start)
-            isEnabled = !localApiBusy
+            isEnabled = !localApiBusy && !modelRuntimeController.isOperationInProgress
         }
     }
 
@@ -1067,9 +1076,238 @@ class ModelManagerActivity : AppCompatActivity() {
         ).show()
     }
 
+    private fun setupModelRuntimeToggle() {
+        tvModelRuntimeState = findViewById(R.id.tv_model_runtime_state)
+        btnModelRuntimeToggle = findViewById(R.id.btn_model_runtime_toggle)
+        btnModelRuntimeToggle.setOnClickListener { onModelRuntimeToggleClicked() }
+        lifecycleScope.launch {
+            combine(
+                engine.state,
+                modelRuntimeController.operationFlow,
+                engine.localApiRunningInfoFlow,
+            ) { _, _, _ -> Unit }.collect {
+                renderModelRuntimeToggle()
+                refreshLocalApi()
+            }
+        }
+        renderModelRuntimeToggle()
+    }
+
+    private fun renderModelRuntimeToggle() {
+        if (!::tvModelRuntimeState.isInitialized || !::btnModelRuntimeToggle.isInitialized) return
+        val target = selectedModelForMode() ?: LlamaEngine.getSelectedModel(applicationContext)
+        val baseInput = modelRuntimeController.policyInput(target)
+        val input = baseInput.copy(
+            selectedIsSpecialModel = baseInput.selectedIsSpecialModel || imageMode,
+        )
+        val state = ModelRuntimeTogglePolicy.uiState(input)
+        val benchmarkRunning = benchmarkJob?.isActive == true
+        tvModelRuntimeState.text = when (state) {
+            ModelRuntimeTogglePolicy.ToggleUiState.HIDDEN -> getString(R.string.model_power_only_chat)
+            ModelRuntimeTogglePolicy.ToggleUiState.START_IDLE -> getString(R.string.model_power_state_idle)
+            ModelRuntimeTogglePolicy.ToggleUiState.STARTING -> getString(R.string.model_power_state_starting)
+            ModelRuntimeTogglePolicy.ToggleUiState.STOPPING -> getString(R.string.model_power_state_stopping)
+            ModelRuntimeTogglePolicy.ToggleUiState.RETRY -> getString(R.string.model_power_state_error)
+            ModelRuntimeTogglePolicy.ToggleUiState.STARTED -> {
+                val loadedId = LlamaEngine.loadedModelId
+                val loadedName = loadedId?.let {
+                    ModelInfo.findModelFor(it, LlamaEngine.getActiveBackend())?.displayName ?: it
+                }
+                if (loadedName != null) {
+                    getString(R.string.model_power_state_running_named, loadedName)
+                } else {
+                    getString(R.string.model_power_state_running)
+                }
+            }
+        }
+        when (state) {
+            ModelRuntimeTogglePolicy.ToggleUiState.START_IDLE,
+            ModelRuntimeTogglePolicy.ToggleUiState.RETRY -> {
+                btnModelRuntimeToggle.setText(R.string.local_api_start)
+                btnModelRuntimeToggle.isEnabled = !benchmarkRunning
+            }
+            ModelRuntimeTogglePolicy.ToggleUiState.STARTED -> {
+                btnModelRuntimeToggle.setText(R.string.local_api_stop)
+                btnModelRuntimeToggle.isEnabled = !benchmarkRunning
+            }
+            ModelRuntimeTogglePolicy.ToggleUiState.STARTING -> {
+                btnModelRuntimeToggle.setText(R.string.model_power_starting)
+                btnModelRuntimeToggle.isEnabled = false
+            }
+            ModelRuntimeTogglePolicy.ToggleUiState.STOPPING -> {
+                btnModelRuntimeToggle.setText(R.string.model_power_stopping)
+                btnModelRuntimeToggle.isEnabled = false
+            }
+            ModelRuntimeTogglePolicy.ToggleUiState.HIDDEN -> {
+                btnModelRuntimeToggle.setText(R.string.local_api_start)
+                btnModelRuntimeToggle.isEnabled = false
+            }
+        }
+        findViewById<View>(R.id.btn_run_benchmark)?.isEnabled = !modelRuntimeController.isOperationInProgress
+    }
+
+    private fun onModelRuntimeToggleClicked() {
+        if (modelRuntimeController.isOperationInProgress) return
+        val target = selectedModelForMode() ?: LlamaEngine.getSelectedModel(applicationContext)
+        val baseInput = modelRuntimeController.policyInput(target)
+        val input = baseInput.copy(
+            selectedIsSpecialModel = baseInput.selectedIsSpecialModel || imageMode,
+        )
+        when (ModelRuntimeTogglePolicy.clickAction(input)) {
+            ModelRuntimeTogglePolicy.ClickAction.START -> startModelFromManager(target)
+            ModelRuntimeTogglePolicy.ClickAction.STOP_DIRECT -> stopModelFromManager()
+            ModelRuntimeTogglePolicy.ClickAction.STOP_CONFIRM -> {
+                AlertDialog.Builder(this)
+                    .setTitle(R.string.model_power_stop_confirm_title)
+                    .setMessage(buildManagerStopConfirmMessage(input))
+                    .setPositiveButton(R.string.local_api_stop) { _, _ -> stopModelFromManager() }
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .show()
+            }
+            ModelRuntimeTogglePolicy.ClickAction.NONE -> Unit
+        }
+    }
+
+    private fun buildManagerStopConfirmMessage(input: ModelRuntimeTogglePolicy.Input): CharSequence {
+        val generating = input.engineState in setOf(
+            ModelRuntimeTogglePolicy.RuntimeStateKind.PROCESSING_SYSTEM_PROMPT,
+            ModelRuntimeTogglePolicy.RuntimeStateKind.PROCESSING_USER_PROMPT,
+            ModelRuntimeTogglePolicy.RuntimeStateKind.PREFILLING_IMAGE,
+            ModelRuntimeTogglePolicy.RuntimeStateKind.GENERATING,
+        )
+        val parts = mutableListOf<String>()
+        if (generating) parts.add(getString(R.string.model_power_stop_confirm_generation))
+        if (input.externalApiRunning) parts.add(getString(R.string.model_power_stop_confirm_api))
+        if (parts.isEmpty()) parts.add(getString(R.string.model_power_stop_confirm_generic))
+        return parts.joinToString("\n")
+    }
+
+    private fun startModelFromManager(target: ModelInfo) {
+        if (target.isImage || target.isTts) return
+        lifecycleScope.launch {
+            val dialog = showModelRuntimeBusyDialog(R.string.model_power_starting_with_model, target.displayName)
+            val result = try {
+                modelRuntimeController.ensureModelStarted(target)
+            } finally {
+                runCatching { dialog.dismiss() }
+                if (modelRuntimeBusyDialog === dialog) modelRuntimeBusyDialog = null
+            }
+            if (isDestroyed || isFinishing) return@launch
+            when (result.outcome) {
+                ModelRuntimeController.StartOutcome.STARTED -> {
+                    Toast.makeText(
+                        this@ModelManagerActivity,
+                        getString(R.string.model_power_started_toast, result.modelName),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+                ModelRuntimeController.StartOutcome.ALREADY_READY -> {
+                    Toast.makeText(
+                        this@ModelManagerActivity,
+                        R.string.model_power_already_running_toast,
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+                ModelRuntimeController.StartOutcome.FILES_MISSING -> {
+                    Toast.makeText(
+                        this@ModelManagerActivity,
+                        R.string.model_power_files_missing,
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+                ModelRuntimeController.StartOutcome.BUSY -> {
+                    Toast.makeText(
+                        this@ModelManagerActivity,
+                        R.string.model_power_engine_busy,
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+                ModelRuntimeController.StartOutcome.UNSUPPORTED_MODEL -> Unit
+                ModelRuntimeController.StartOutcome.FAILED -> {
+                    Toast.makeText(
+                        this@ModelManagerActivity,
+                        getString(
+                            R.string.model_power_start_failed_toast,
+                            result.error?.message ?: "",
+                        ),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
+            renderModelRuntimeToggle()
+            refreshStates()
+        }
+    }
+
+    private fun stopModelFromManager() {
+        lifecycleScope.launch {
+            val dialog = showModelRuntimeBusyDialog(R.string.model_power_stopping)
+            val result = try {
+                modelRuntimeController.stopModel()
+            } finally {
+                runCatching { dialog.dismiss() }
+                if (modelRuntimeBusyDialog === dialog) modelRuntimeBusyDialog = null
+            }
+            if (isDestroyed || isFinishing) return@launch
+            when (result.outcome) {
+                ModelRuntimeController.StopOutcome.STOPPED,
+                ModelRuntimeController.StopOutcome.ALREADY_STOPPED -> {
+                    Toast.makeText(
+                        this@ModelManagerActivity,
+                        R.string.model_power_stopped_toast,
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+                ModelRuntimeController.StopOutcome.TIMED_OUT,
+                ModelRuntimeController.StopOutcome.FAILED -> {
+                    Toast.makeText(
+                        this@ModelManagerActivity,
+                        R.string.model_power_stop_failed_toast,
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            }
+            renderModelRuntimeToggle()
+            refreshStates()
+        }
+    }
+
+    /** Modal, non-cancelable waiting indicator so no other operations can run while starting/stopping. */
+    private fun showModelRuntimeBusyDialog(textRes: Int, arg: String? = null): AlertDialog {
+        runCatching { modelRuntimeBusyDialog?.dismiss() }
+        val density = resources.displayMetrics.density
+        fun dp(value: Int): Int = (value * density).toInt()
+        val spinner = CircularProgressIndicator(this).apply {
+            isIndeterminate = true
+        }
+        val message = if (arg != null) getString(textRes, arg) else getString(textRes)
+        val text = TextView(this).apply {
+            this.text = message
+            textSize = 15f
+            gravity = Gravity.CENTER
+            setPadding(0, dp(16), 0, 0)
+            setTextColor(getColor(R.color.settings_text_primary))
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(28), dp(24), dp(28), dp(24))
+            addView(spinner)
+            addView(text)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setView(container)
+            .setCancelable(false)
+            .create()
+        dialog.setCanceledOnTouchOutside(false)
+        modelRuntimeBusyDialog = dialog
+        if (!isDestroyed && !isFinishing) dialog.show()
+        return dialog
+    }
+
     private fun onRunBenchmarkClicked() {
         if (isDestroyed || isFinishing) return
-        if (benchmarkJob?.isActive == true || localApiBusy) {
+        if (benchmarkJob?.isActive == true || localApiBusy || modelRuntimeController.isOperationInProgress) {
             Toast.makeText(this, R.string.benchmark_engine_busy, Toast.LENGTH_SHORT).show()
             return
         }
@@ -1928,7 +2166,7 @@ class ModelManagerActivity : AppCompatActivity() {
 
     private fun selectModel(model: ModelInfo) {
         val previous = LlamaEngine.getSelectedModel(this)
-        if (localApiBusy || benchmarkJob?.isActive == true) {
+        if (localApiBusy || benchmarkJob?.isActive == true || modelRuntimeController.isOperationInProgress) {
             modelAdapter.updateSelection(previous.id)
             Toast.makeText(this, R.string.toast_please_wait_model, Toast.LENGTH_SHORT).show()
             return
@@ -2944,6 +3182,8 @@ class ModelManagerActivity : AppCompatActivity() {
         benchmarkJob = null
         benchmarkDialog?.dismiss()
         benchmarkDialog = null
+        modelRuntimeBusyDialog?.dismiss()
+        modelRuntimeBusyDialog = null
         logViewerDialog?.dismiss()
         logViewerDialog = null
         orphanedStorageDialog?.dismiss()

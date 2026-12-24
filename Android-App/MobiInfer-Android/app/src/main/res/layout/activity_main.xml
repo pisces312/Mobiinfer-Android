@@ -129,6 +129,15 @@
                                 android:src="@drawable/ic_expand_more"
                                 app:tint="?attr/colorOnSurfaceVariant" />
 
+                            <ImageButton
+                                android:id="@+id/btn_model_power"
+                                android:layout_width="40dp"
+                                android:layout_height="40dp"
+                                android:background="?attr/selectableItemBackgroundBorderless"
+                                android:contentDescription="@string/model_power_start"
+                                android:src="@drawable/ic_power"
+                                app:tint="?attr/colorOnSurfaceVariant" />
+
                             <TextView
                                 android:id="@+id/btn_language"
                                 android:layout_width="40dp"
