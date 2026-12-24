@@ -419,7 +419,7 @@
 
     <string name="benchmark_run">性能自测</string>
     <string name="benchmark_title">端侧性能自测</string>
-    <string name="benchmark_model_not_loaded">请先加载一个文本/多模态模型后再运行性能自测</string>
+    <string name="benchmark_model_not_loaded">模型尚未加载：请先回聊天页发送一条消息加载模型，加载完成后再运行性能自测</string>
     <string name="benchmark_engine_busy">模型正在运行中，请等待当前任务完成后再测</string>
     <string name="benchmark_status_preparing">正在准备干净的测试上下文…</string>
     <string name="benchmark_status_prefilling">预热与 Prefill 计算中…</string>

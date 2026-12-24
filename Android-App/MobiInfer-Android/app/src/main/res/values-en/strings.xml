@@ -423,7 +423,7 @@
 
     <string name="benchmark_run">Run Benchmark</string>
     <string name="benchmark_title">Performance Self-Test</string>
-    <string name="benchmark_model_not_loaded">Load a chat or multimodal model first before running the benchmark.</string>
+    <string name="benchmark_model_not_loaded">Model not loaded yet. Send a message in the chat screen to load the model first, then run the benchmark.</string>
     <string name="benchmark_engine_busy">Model is currently busy. Wait for the active task to finish.</string>
     <string name="benchmark_status_preparing">Preparing clean benchmark context…</string>
     <string name="benchmark_status_prefilling">Prefilling benchmark prompt…</string>

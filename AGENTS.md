@@ -7,6 +7,18 @@
 - 当前目标：在 Android App 中支持把手机 `Download/models` 作为模型存储目录，并注册本地 Qwen3.5-4B / Qwen3.5-9B GGUF 条目。
 - 本地测试模型：`D:\models\gguf\qwen3-5-4B-Q4_K_M.gguf`（Windows 已测通）、`D:\models\Qwen3.5-9B-GGUF\Qwen3.5-9B-UD-Q4_K_XL.gguf`。
 - Git 约定：`origin` 指向个人 fork，`upstream` 指向原仓库；commit / push 前必须先征得用户确认。
+- 真机实测记录与截图：`D:\workspace\design\mobiinf\benchmark-2026-12-24-1214.md`、`D:\workspace\design\mobiinf\benchmark-2026-12-24-1214.png`。
+
+## 真机验证与已知行为
+
+- 测试设备：HONOR BKQ-AN80（荣耀 Magic8，SM8850 / arm64-v8a，Android 17 / SDK 37，Hexagon v81）。
+- 实测模型 `Qwen3.5-9B (UD-Q4_K_XL, Local)`（id `local-2c488e6017`）在 `Hexagon NPU (v81)` 上运行成功，`n_ctx=16384`：Prefill 117.0 tok/s（244 tok）、TTFT 2266 ms、Decode 7.3 tok/s（63 tok）、总耗时 10.90 s、峰值内存 1210 MB；Runtime 状态为 `Ready ... on NPU_HEXAGON`。不支持或未实现的算子可能按算子回退 CPU，但主计算路径为 HTP。
+- 冷启动不自动加载上次模型：App 进程重启后只有探测日志，`Active Model` 显示 not loaded；模型在聊天页发送第一条消息时懒加载。此时直接点“性能自测”会弹未加载提示，属预期行为。
+- 性能自测未加载提示（`benchmark_model_not_loaded`）已改为可操作文案，中/英/德三语同步：
+  - zh：`模型尚未加载：请先回聊天页发送一条消息加载模型，加载完成后再运行性能自测`
+  - en：`Model not loaded yet. Send a message in the chat screen to load the model first, then run the benchmark.`
+  - de：`Modell noch nicht geladen. Sende zuerst im Chat eine Nachricht, um das Modell zu laden, und starte dann den Benchmark.`
+- `ModelManagerActivity.onRunBenchmarkClicked()` 与自测弹窗内重新测试入口的 `benchmark_model_not_loaded` Toast 时长均为 `LENGTH_LONG`。
 
 ## 本地不编译 native code 的构建方式
 

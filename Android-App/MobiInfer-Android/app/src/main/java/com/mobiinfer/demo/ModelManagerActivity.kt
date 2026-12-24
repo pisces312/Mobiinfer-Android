@@ -1084,7 +1084,7 @@ class ModelManagerActivity : AppCompatActivity() {
             return
         }
         if (!engine.isModelLoaded) {
-            Toast.makeText(this, R.string.benchmark_model_not_loaded, Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, R.string.benchmark_model_not_loaded, Toast.LENGTH_LONG).show()
             return
         }
         showBenchmarkDialog()
@@ -1144,7 +1144,7 @@ class ModelManagerActivity : AppCompatActivity() {
         fun startRun() {
             if (isDestroyed || isFinishing || !dialog.isShowing) return
             if (!engine.isModelLoaded) {
-                Toast.makeText(this, R.string.benchmark_model_not_loaded, Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, R.string.benchmark_model_not_loaded, Toast.LENGTH_LONG).show()
                 return
             }
             latestReport = null

@@ -392,7 +392,7 @@
 <string name="runtime_logs_close">Schließen</string>
 <string name="benchmark_run">Benchmark ausführen</string>
 <string name="benchmark_title">Leistungs-Selbsttest</string>
-<string name="benchmark_model_not_loaded">Lade zuerst ein Chat- oder multimodales Modell, bevor du den Benchmark ausführst.</string>
+<string name="benchmark_model_not_loaded">Modell noch nicht geladen. Sende zuerst im Chat eine Nachricht, um das Modell zu laden, und starte dann den Benchmark.</string>
 <string name="benchmark_engine_busy">Das Modell ist gerade beschäftigt. Warte, bis die aktive Aufgabe abgeschlossen ist.</string>
 <string name="benchmark_status_preparing">Saubere Benchmark-Umgebung wird vorbereitet…</string>
 <string name="benchmark_status_prefilling">Benchmark-Prompt wird vorgefüllt…</string>
