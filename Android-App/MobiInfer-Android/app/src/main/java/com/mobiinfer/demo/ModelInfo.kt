@@ -218,6 +218,14 @@ data class ModelInfo(
     val storageDirName: String? = null,
     /** Relative path (POSIX separators) under the active model root for scanned local GGUF files. */
     val localRelativePath: String? = null,
+    /**
+     * Relative directory (POSIX separators, "." for the model root itself) of a
+     * multi-file Hexagon MoE bundle discovered by local scanning. When non-null,
+     * [ModelStorage.modelDirFor] resolves to this bundle root so relative
+     * [ggufFileName], [mmprojFileName], [draftFileName], and [expertsDirectory]
+     * all resolve inside the bundle instead of next to the dense GGUF alone.
+     */
+    val localBundleDir: String? = null,
     /** GGUF `general.architecture` for scanned local models (e.g. "qwen35"). */
     val architecture: String? = null,
     /** Whether the GGUF chat template advertises `enable_thinking` (scanned local models). */
@@ -457,7 +465,7 @@ data class ModelInfo(
 
     /** Total bytes this model occupies on disk once every file is present. */
     val installedBytes: Long
-        get() = if (bundleManifestFile != null) {
+        get() = if (bundleManifestFile != null || localBundleDir != null) {
             totalBytes
         } else {
             (ggufBytes ?: 0L) + (mmprojBytes ?: 0L) + (acousticBytes ?: 0L) +

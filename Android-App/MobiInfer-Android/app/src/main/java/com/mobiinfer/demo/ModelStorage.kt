@@ -132,14 +132,17 @@ object ModelStorage {
      * root, rejecting absolute paths, traversal segments, and canonical paths
      * escaping the root.
      */
-    private fun localScannedFile(context: Context, model: ModelInfo): File? {
-        val relative = model.localRelativePath?.trim()?.replace('\\', '/')
+    private fun localScannedFile(context: Context, model: ModelInfo): File? =
+        resolveLocalScannedFile(modelDirFile(context), model.localRelativePath)
+
+    /** Pure-JVM resolver for a scanned relative file path contained under [modelRootDir]. */
+    internal fun resolveLocalScannedFile(modelRootDir: File, relativePath: String?): File? {
+        val relative = relativePath?.trim()?.replace('\\', '/')
         if (relative.isNullOrEmpty() || relative.startsWith("/") || relative.contains("..")) {
             return null
         }
-        val root = modelDirFile(context)
         val rootCanonical = try {
-            root.canonicalFile
+            modelRootDir.canonicalFile
         } catch (_: Throwable) {
             return null
         }
@@ -152,11 +155,49 @@ object ModelStorage {
         val rootPrefix = rootCanonical.absolutePath.let {
             if (it.endsWith(File.separator)) it else it + File.separator
         }
+        return canonical.takeIf {
+            it.absolutePath != rootCanonical.absolutePath && it.absolutePath.startsWith(rootPrefix)
+        }
+    }
+
+    private fun localBundleRootDir(context: Context, model: ModelInfo): File? =
+        localBundleRootDir(modelDirFile(context), model)
+
+    /**
+     * Pure-JVM bundle root resolver. [ModelInfo.localBundleDir] may be `"."`
+     * (bundle unpacked directly into the active model root) or a relative
+     * subdirectory path; escaping / traversal paths return null.
+     */
+    internal fun localBundleRootDir(modelRootDir: File, model: ModelInfo): File? {
+        val raw = model.localBundleDir ?: return null
+        val relative = raw.trim().replace('\\', '/')
+        if (relative.isEmpty() || relative == ".") return try {
+            modelRootDir.canonicalFile
+        } catch (_: Throwable) {
+            null
+        }
+        if (relative.startsWith("/") || relative.contains("..") || ':' in relative) return null
+        val rootCanonical = try {
+            modelRootDir.canonicalFile
+        } catch (_: Throwable) {
+            return null
+        }
+        val canonical = try {
+            File(rootCanonical, relative).canonicalFile
+        } catch (_: Throwable) {
+            return null
+        }
+        val rootPrefix = rootCanonical.absolutePath.let {
+            if (it.endsWith(File.separator)) it else it + File.separator
+        }
         return canonical.takeIf { it.absolutePath.startsWith(rootPrefix) }
     }
 
     fun modelDirFor(context: Context, model: ModelInfo): String {
         if (model.localRelativePath != null) {
+            if (model.localBundleDir != null) {
+                localBundleRootDir(context, model)?.let { return it.absolutePath }
+            }
             val localFile = localScannedFile(context, model)
             val parent = localFile?.parentFile ?: modelDirFile(context)
             return parent.absolutePath
@@ -451,8 +492,7 @@ object ModelStorage {
     /** Per-model completeness check (any model, not just the selection). */
     fun modelsExist(context: Context, model: ModelInfo): Boolean {
         if (model.localRelativePath != null) {
-            val file = localScannedFile(context, model) ?: return false
-            return file.isFile && file.length() > 0L
+            return localModelsExistInRoot(modelDirFile(context), model)
         }
         val dir = File(modelDirFor(context, model))
         if (model.extraFiles.isNotEmpty()) {
@@ -464,6 +504,19 @@ object ModelStorage {
             }
         }
         return modelsExistInDir(dir, model)
+    }
+
+    /**
+     * Pure-JVM completeness check for a locally scanned model (standalone GGUF or
+     * multi-file bundle). Bundles verify every expert shard listed by
+     * `manifest.json` via [modelsExistInDir] rather than only the dense GGUF.
+     */
+    internal fun localModelsExistInRoot(modelRootDir: File, model: ModelInfo): Boolean {
+        val file = resolveLocalScannedFile(modelRootDir, model.localRelativePath) ?: return false
+        if (!file.isFile || file.length() <= 0L) return false
+        if (model.expertsDirectory == null) return true
+        val bundleRoot = localBundleRootDir(modelRootDir, model) ?: return false
+        return modelsExistInDir(bundleRoot, model)
     }
 
     internal fun modelsExistInDir(dir: File, model: ModelInfo): Boolean {
@@ -482,6 +535,9 @@ object ModelStorage {
     /** Bytes this model owns on its own under its per-model directory. */
     fun ownDownloadedBytes(context: Context, model: ModelInfo): Long {
         if (model.localRelativePath != null) {
+            if (model.localBundleDir != null) {
+                localBundleRootDir(context, model)?.let { return bundlePayloadBytes(it, model) }
+            }
             val file = localScannedFile(context, model)
             return if (file != null && file.isFile) file.length() else 0L
         }
@@ -497,6 +553,40 @@ object ModelStorage {
      * least one regular file (bounded traversal, short-circuits on first file).
      * Updates the in-memory presence cache for lock-free Main-thread reads.
      */
+    /** Sums only the bundle payload files (dense, mmproj, draft, expert shards) under [bundleDir]. */
+    internal fun bundlePayloadBytes(bundleDir: File, model: ModelInfo): Long {
+        val targets = LinkedHashSet<File>()
+        val root = try {
+            bundleDir.canonicalFile
+        } catch (_: Throwable) {
+            return 0L
+        }
+        model.ggufFileName.trim().takeIf { it.isNotEmpty() }?.let { targets += File(root, it) }
+        model.mmprojFileName?.let { targets += File(root, it) }
+        model.draftFileName?.let { targets += File(root, it) }
+        model.expertsDirectory?.let { targets += File(root, it) }
+        var total = 0L
+        val countedFiles = HashSet<String>()
+        for (target in targets) {
+            val canonical = try {
+                target.canonicalFile
+            } catch (_: Throwable) {
+                continue
+            }
+            val prefix = root.absolutePath + File.separator
+            if (!canonical.absolutePath.startsWith(prefix)) continue
+            if (canonical.isFile) {
+                if (countedFiles.add(canonical.absolutePath)) total += canonical.length()
+            } else if (canonical.isDirectory) {
+                canonical.walkTopDown().forEach { file ->
+                    val path = try { file.canonicalPath } catch (_: Throwable) { "" }
+                    if (file.isFile && path.isNotEmpty() && countedFiles.add(path)) total += file.length()
+                }
+            }
+        }
+        return total
+    }
+
     fun hasAnyLocalFiles(context: Context, model: ModelInfo): Boolean {
         val present = if (model.localRelativePath != null) {
             val file = localScannedFile(context, model)

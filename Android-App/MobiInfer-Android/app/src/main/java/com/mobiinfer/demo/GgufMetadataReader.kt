@@ -13,6 +13,7 @@ import java.io.InputStream
  * Only the few text metadata fields needed by the app are decoded:
  * - general.architecture
  * - general.name / general.basename
+ * - general.file_type (llama_ftype fallback for quant label when filename omits it)
  * - tokenizer.chat_template (used to detect `enable_thinking` support)
  *
  * All other metadata values (including large tokenizer vocab arrays) are
@@ -50,6 +51,7 @@ object GgufMetadataReader {
         val name: String? = null,
         val basename: String? = null,
         val chatTemplate: String? = null,
+        val fileType: Int? = null,
     ) {
         val supportsThinking: Boolean
             get() = chatTemplate?.contains("enable_thinking", ignoreCase = true) == true
@@ -82,6 +84,7 @@ object GgufMetadataReader {
         var name: String? = null
         var basename: String? = null
         var chatTemplate: String? = null
+        var fileType: Int? = null
 
         for (i in 0 until kvCount) {
             val keyLen = readUInt64(input)
@@ -101,6 +104,10 @@ object GgufMetadataReader {
                     val value = readWantedString(input, valueType)
                     if (value != null) basename = value
                 }
+                "general.file_type" -> {
+                    val value = readWantedUint32(input, valueType)
+                    if (value != null && value in 0L..Int.MAX_VALUE.toLong()) fileType = value.toInt()
+                }
                 "tokenizer.chat_template" -> {
                     val value = readWantedString(input, valueType)
                     if (value != null) chatTemplate = value
@@ -113,6 +120,7 @@ object GgufMetadataReader {
             name = name?.trim()?.takeIf { it.isNotEmpty() },
             basename = basename?.trim()?.takeIf { it.isNotEmpty() },
             chatTemplate = chatTemplate?.takeIf { it.isNotEmpty() },
+            fileType = fileType,
         )
     }
 
@@ -128,6 +136,14 @@ object GgufMetadataReader {
             return null
         }
         return readStringBytes(input, len.toInt())
+    }
+
+    private fun readWantedUint32(input: InputStream, valueType: Int): Long? {
+        if (valueType != TYPE_UINT32 && valueType != TYPE_INT32) {
+            skipValue(input, valueType)
+            return null
+        }
+        return readUInt32(input)
     }
 
     private fun skipValue(input: InputStream, valueType: Int) {

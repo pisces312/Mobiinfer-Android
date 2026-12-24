@@ -212,6 +212,8 @@
     <string name="toast_notification_denied">Notification permission denied. Download will continue, but you won\'t see progress notifications.</string>
     <string name="delete_dialog_title">Delete Model Files</string>
     <string name="delete_dialog_message">Delete %1$s model files?\n\nThis will remove:\n%2$s\n\nYou will need to re-download to use the model.</string>
+    <string name="delete_dialog_message_local_bundle">Delete local model bundle files for %1$s?\n\nThis removes the bundle\'s main GGUF, expert shard directory, draft model, and vision projector (files outside the bundle are left untouched).\n\nBundle folder: %2$s</string>
+    <string name="model_local_bundle_missing_hint">This local model bundle is not downloaded from the app. Make sure the expert shards (%1$s) and model files are fully copied into %2$s</string>
     <string name="model_files_deleted">Model files deleted</string>
     <string name="toast_no_files_to_delete">No files to delete</string>
     <string name="toast_delete_failed">Delete failed: %1$s</string>

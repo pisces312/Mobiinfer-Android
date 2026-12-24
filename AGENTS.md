@@ -5,9 +5,21 @@
 - 设计/计划文档：`D:\workspace\design\mobiinf\PLAN.md`（本地 Windows 路径；修改代码或讨论方案前先阅读）。
 - 当前功能分支：`feat/external-models-dir`（基于 fork 的 `main`，v0.5.11）。
 - 当前目标：在 Android App 中支持把手机 `Download/models` 作为模型存储目录，并注册本地 Qwen3.5-4B / Qwen3.5-9B GGUF 条目。
-- 本地测试模型：`D:\models\gguf\qwen3-5-4B-Q4_K_M.gguf`（Windows 已测通）、`D:\models\Qwen3.5-9B-GGUF\Qwen3.5-9B-UD-Q4_K_XL.gguf`。
+- 本地测试模型（Windows 侧语言模型已于 2026-12-24 迁移到 `E:\llm-models`）：`E:\llm-models\qwen3-5-4B-Q4_K_M.gguf`、`E:\llm-models\Qwen3.5-9B-GGUF\Qwen3.5-9B-UD-Q4_K_XL.gguf`；Hexagon NPU MoE bundle 样例在 `E:\llm-models\Qwen3.5-35B-A3B-gguf-hexagon`（手机端对应 `Download/models/`）。
 - Git 约定：`origin` 指向个人 fork，`upstream` 指向原仓库；commit / push 前必须先征得用户确认。
 - 真机实测记录与截图：`D:\workspace\design\mobiinf\benchmark-2026-12-24-1214.md`、`D:\workspace\design\mobiinf\benchmark-2026-12-24-1214.png`。
+
+## 本地多文件 NPU bundle 扫描
+
+用户把整套 Hexagon MoE bundle 手动复制进模型根目录（默认 `Download/models`）时，`ScannedModelRegistry` 会识别
+`<任意目录>/` 下的 `models/`（或 `dense/`）主 GGUF + `experts-htp-tiled/`（或 `experts*/`）`manifest.json` 及分片：
+合成带 `localBundleDir` / `expertsDirectory` / `mmprojFileName` / `draftFileName` 的单个 `ModelInfo`，
+`ModelStorage.modelDirFor` 对这类条目返回 bundle 根目录（`localRelativePath` 仍指向主 GGUF 用于 `modelPath`），
+完整度走 `missingExpertFile` 分片校验，删除只删 bundle 自身 payload。草稿 GGUF（`dspark`/`dflash`）不单独成卡片；
+若放在 catalog 固定目录（如 `qwen35-35b-a3b/`）则交给内置条目，不重复建卡片。HTP tiled 专家包仅支持 Hexagon NPU 后端。
+详细设计见 `D:\workspace\design\mobiinf\2026-12-24-local-npu-bundle-scan.md`。
+模型列表（模型管理卡片与首页顶部下拉）统一将本地已有模型（READY / UPDATE_AVAILABLE / 运行中）置顶并加粗高亮，
+排序逻辑集中在 `ModelFamilyGroup.sortFamiliesLocalFirst` / `sortModelsLocalFirst`（稳定排序，本地与非本地各自保持原顺序）。
 
 ## 真机验证与已知行为
 
@@ -80,7 +92,18 @@ Set-Location 'D:\3rd-party-projects\Mobiinfer-Android\Android-App\MobiInfer-Andr
 & 'D:\dev\gradle-9.6.1\bin\gradle.bat' :app:assembleRelease --console=plain
 ```
 
-- 正式版产物：`Android-App/MobiInfer-Android/app/build/outputs/apk/release/MobiInfer-Android-v0.5.11-release.apk`。交付前必须用 `apksigner verify --verbose --print-certs <apk>` 验签（`D:\dev\android_sdk\build-tools\37.0.0\apksigner.bat`），确认 `Verifies` 且签名证书为用户 release 证书；若任一变量缺失，Gradle 会静默产出未签名 APK，此时不能作为正式版交付。
+- 正式版产物：`Android-App/MobiInfer-Android/app/build/outputs/apk/release/MobiInfer-Android-v0.5.11-release.apk`。交付前必须用 `apksigner verify --verbose --print-certs <apk>` 验签（`D:\dev\android_sdk\build-tools\37.0.0\apksigner.bat`），确认 `Verifies` 且签名证书为用户 release 证书（用户当前正式证书 DN 为 `CN=pisces312, O=pisces312`，证书 SHA-256 `abadebd2fc9523628b5dacfa0fb40f652df0e161b71820c7a4b5a40653ee0b90`；与上游官方正式证书 `CN=MobiInfer` / `01e0352b...` 不同）；若任一变量缺失，Gradle 会静默产出未签名 APK，此时不能作为正式版交付。
+
+### 包名与签名冲突规则（重要，勿混淆）
+
+- **`applicationId` 对所有构建类型都是 `com.mobiinfer.demo`**：`buildTypes.debug` 只设了 `versionNameSuffix = "-debug"`，**没有** `applicationIdSuffix`，所以 debug 与 release 包名完全相同，会互相覆盖或被对方顶掉。
+- **本机 debug 与上游官方 debug 密钥不同**：
+  - 本机 debug 未设自定义 `signingConfig`，使用默认 `C:\Users\nili6\.android\debug.keystore`（别名 `androiddebugkey`），证书 `CN=Android Debug`、SHA-256 `a0a19938f489e924cfcd6c4664b3264a8e5b4fe2c440586a57ac101e85a80b23`。
+  - 上游 GitHub Release 的官方 `MobiInfer-Android-v0.5.11-debug.apk`（文件 SHA-256 `8c581471...`）是在上游 CI 构建的，其 debug 证书 SHA-256 为 `ef4bf03c6f248e29ae7e47218e83fdaabb4fd5cf49f72bcdacbed2cc4624c8e2`（本机没有它的私钥，无法用该证书重签）。
+- 因此：**本机正式版（个人 `KEY_*` 证书）、本机 debug（本机 `debug.keystore` 证书）、上游官方正式版、上游官方 debug 四者包名同为 `com.mobiinfer.demo` 但签名不同**，两两之间直接覆盖安装都会报“签名不一致 / `INSTALL_FAILED_UPDATE_INCOMPATIBLE`”。
+  - 换签名来源前必须先卸载设备上已有的 `com.mobiinfer.demo`（会清除应用私有数据/聊天记录，公共 `Download/models` 模型不受影响），或在安装前先用 `apksigner verify --print-certs` 确认设备当前包证书一致。
+  - 同一台手机上也不要混装本机 debug 和本机正式版；日常自用推荐统一用 `KEY_*` 签名的正式版，反复覆盖升级不掉数据。
+  - 正式版默认 `update_manifest_url` 仍指向上游 `https://mobiinfer.yiguzhaojin.cn/update.json`（上游更新包是上游证书，不能覆盖个人签名包）。
 
 ---
 

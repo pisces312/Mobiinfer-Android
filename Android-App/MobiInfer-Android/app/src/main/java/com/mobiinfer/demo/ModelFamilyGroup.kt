@@ -195,6 +195,45 @@ data class ModelFamilyGroup(
             return tiers.first()
         }
 
+        /** True when weights are physically present locally (ready, updatable, or running). */
+        fun isRowLocallyPresent(state: ModelRowState, running: Boolean = false): Boolean =
+            running || state == ModelRowState.READY || state == ModelRowState.UPDATE_AVAILABLE
+
+        /**
+         * Stable sort placing locally present family cards at the top, keeping
+         * original relative order within installed and non-installed sections.
+         * Uses the currently displayed [resolveActiveTier] so highlight and card
+         * position always match the tier shown on the card.
+         */
+        fun sortFamiliesLocalFirst(
+            groups: List<ModelFamilyGroup>,
+            selectedModelId: String,
+            states: Map<String, ModelRowUi>,
+            pinnedTierByFamily: Map<String, String> = emptyMap(),
+        ): List<ModelFamilyGroup> {
+            if (groups.size <= 1) return groups
+            return groups.sortedByDescending { group ->
+                val tier = resolveActiveTier(
+                    group = group,
+                    pinnedTierId = pinnedTierByFamily[group.familyId],
+                    selectedModelId = selectedModelId,
+                    states = states,
+                )
+                val ui = states[tier.id]
+                val present = ui != null && isRowLocallyPresent(ui.state, ui.running)
+                if (present) 1 else 0
+            }
+        }
+
+        /** Stable sort for flat model lists (e.g. toolbar model selector). */
+        fun sortModelsLocalFirst(
+            models: List<ModelInfo>,
+            isLocalPresent: (ModelInfo) -> Boolean,
+        ): List<ModelInfo> {
+            if (models.size <= 1) return models
+            return models.sortedByDescending { if (isLocalPresent(it)) 1 else 0 }
+        }
+
         /**
          * Appends a compact status glyph to [baseLabel] so users can tell at a
          * glance which quantization tiers are already downloaded or updating.

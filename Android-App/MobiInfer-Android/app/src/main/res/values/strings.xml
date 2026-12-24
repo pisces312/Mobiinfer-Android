@@ -208,6 +208,8 @@
     <string name="toast_notification_denied">未授权通知权限，下载会继续，但你将看不到进度通知</string>
     <string name="delete_dialog_title">删除模型文件</string>
     <string name="delete_dialog_message">确定要删除 %1$s 的模型文件吗？\n\n这将删除:\n%2$s\n\n删除后需要重新下载才能使用。</string>
+    <string name="delete_dialog_message_local_bundle">确定要删除 %1$s 的本地模型包文件吗？\n\n将删除该模型包的主模型 GGUF、专家分片目录、草稿模型与视觉投影文件（不删除包外其他文件）。\n\n模型包目录：%2$s</string>
+    <string name="model_local_bundle_missing_hint">本地模型包不提供在线下载。请确认专家分片（%1$s）和模型文件已完整复制到 %2$s</string>
     <string name="model_files_deleted">模型文件已删除</string>
     <string name="toast_no_files_to_delete">没有可删除的文件</string>
     <string name="toast_delete_failed">删除失败: %1$s</string>

@@ -45,6 +45,7 @@ class ModelAdapter(
     }
 
     private var families: List<ModelFamilyGroup> = emptyList()
+    private var baseFamilies: List<ModelFamilyGroup> = emptyList()
     private val familyIndexByModelId = HashMap<String, Int>()
     private val userPinnedTierByFamily = HashMap<String, String>()
     private var currentSelectedId = selectedModelId
@@ -145,7 +146,17 @@ class ModelAdapter(
         val density = ctx.resources.displayMetrics.density
 
         holder.boundModelId = activeTier.id
+        val isLocalPresent = ModelFamilyGroup.isRowLocallyPresent(ui.state, ui.running)
         holder.tvName.text = group.title
+        holder.tvName.setTypeface(
+            Typeface.create("sans-serif-medium", if (isLocalPresent) Typeface.BOLD else Typeface.NORMAL)
+        )
+        holder.tvName.setTextColor(
+            ContextCompat.getColor(
+                ctx,
+                if (isLocalPresent) R.color.on_primary_container else R.color.settings_text_primary,
+            )
+        )
         val badge = group.backendBadge
         if (badge != null) {
             holder.tvBackendBadge.text = badge
@@ -165,17 +176,24 @@ class ModelAdapter(
 
         val isSelected = activeTier.id == currentSelectedId
         holder.card.isSelected = isSelected
-        val bgColor = ContextCompat.getColor(
-            ctx,
-            if (isSelected) R.color.settings_card_selected_surface else R.color.settings_card_surface,
-        )
-        val strokeColor = ContextCompat.getColor(
-            ctx,
-            if (isSelected) R.color.primary else R.color.settings_card_stroke,
-        )
-        holder.card.setCardBackgroundColor(bgColor)
-        holder.card.strokeColor = strokeColor
-        holder.card.strokeWidth = ((if (isSelected) 1.5f else 1f) * density).toInt().coerceAtLeast(1)
+        val bgRes = when {
+            isSelected -> R.color.settings_card_selected_surface
+            isLocalPresent -> R.color.primary_container
+            else -> R.color.settings_card_surface
+        }
+        val strokeRes = if (isSelected || isLocalPresent) {
+            R.color.primary
+        } else {
+            R.color.settings_card_stroke
+        }
+        val strokeDp = when {
+            isSelected -> 1.8f
+            isLocalPresent -> 1.5f
+            else -> 1f
+        }
+        holder.card.setCardBackgroundColor(ContextCompat.getColor(ctx, bgRes))
+        holder.card.strokeColor = ContextCompat.getColor(ctx, strokeRes)
+        holder.card.strokeWidth = (strokeDp * density).toInt().coerceAtLeast(1)
         holder.ivSelected.setImageResource(
             if (isSelected) R.drawable.ic_radio_on else R.drawable.ic_radio_off
         )
@@ -260,6 +278,18 @@ class ModelAdapter(
         if (!activeTier.retired && ui.state == ModelRowState.DOWNLOADING && ui.message == null) {
             holder.tvState.text = ctx.getString(R.string.status_downloading)
         }
+        holder.tvState.setTypeface(
+            Typeface.create(
+                Typeface.defaultFromStyle(Typeface.NORMAL),
+                if (isLocalPresent) Typeface.BOLD else Typeface.NORMAL,
+            )
+        )
+        holder.tvState.setTextColor(
+            ContextCompat.getColor(
+                ctx,
+                if (isLocalPresent) R.color.primary else R.color.settings_text_secondary,
+            )
+        )
 
         holder.itemView.setOnClickListener {
             val clickedPos = holder.bindingAdapterPosition
@@ -272,10 +302,17 @@ class ModelAdapter(
                 val oldFamilyIdx = familyIndexOf(currentSelectedId)
                 currentSelectedId = activeTier.id
                 userPinnedTierByFamily[group.familyId] = activeTier.id
-                if (oldFamilyIdx >= 0 && oldFamilyIdx != clickedPos) {
-                    notifyItemChanged(oldFamilyIdx)
+                if (resortFamilies()) {
+                    notifyDataSetChanged()
+                } else {
+                    val newFamilyIdx = familyIndexOf(activeTier.id)
+                    if (oldFamilyIdx >= 0 && oldFamilyIdx != newFamilyIdx) {
+                        notifyItemChanged(oldFamilyIdx)
+                    }
+                    if (newFamilyIdx >= 0) {
+                        notifyItemChanged(newFamilyIdx)
+                    }
                 }
-                notifyItemChanged(clickedPos)
                 onModelSelected(activeTier)
             }
         }
@@ -615,21 +652,27 @@ class ModelAdapter(
     fun updateSelection(modelId: String) {
         val oldFamilyIdx = familyIndexOf(currentSelectedId)
         currentSelectedId = modelId
-        val newFamilyIdx = familyIndexOf(modelId)
-        if (newFamilyIdx >= 0) {
-            userPinnedTierByFamily[families[newFamilyIdx].familyId] = modelId
+        val targetFamilyIdx = familyIndexOf(modelId)
+        if (targetFamilyIdx >= 0) {
+            userPinnedTierByFamily[families[targetFamilyIdx].familyId] = modelId
         }
-        if (oldFamilyIdx >= 0 && oldFamilyIdx != newFamilyIdx) {
-            notifyItemChanged(oldFamilyIdx)
-        }
-        if (newFamilyIdx >= 0) {
-            notifyItemChanged(newFamilyIdx)
+        if (resortFamilies()) {
+            notifyDataSetChanged()
+        } else {
+            val newFamilyIdx = familyIndexOf(modelId)
+            if (oldFamilyIdx >= 0 && oldFamilyIdx != newFamilyIdx) {
+                notifyItemChanged(oldFamilyIdx)
+            }
+            if (newFamilyIdx >= 0) {
+                notifyItemChanged(newFamilyIdx)
+            }
         }
     }
 
     fun setStates(newStates: Map<String, ModelRowUi>) {
         states.clear()
         states.putAll(newStates)
+        resortFamilies()
         notifyDataSetChanged()
     }
 
@@ -650,6 +693,7 @@ class ModelAdapter(
         currentSelectedId = selectedId
         states.clear()
         states.putAll(newStates)
+        resortFamilies()
         progressHolder = null
         notifyDataSetChanged()
     }
@@ -658,8 +702,12 @@ class ModelAdapter(
 
     fun updateRow(modelId: String, ui: ModelRowUi) {
         states[modelId] = ui
-        val familyIdx = familyIndexOf(modelId)
-        if (familyIdx >= 0) notifyItemChanged(familyIdx)
+        if (resortFamilies()) {
+            notifyDataSetChanged()
+        } else {
+            val familyIdx = familyIndexOf(modelId)
+            if (familyIdx >= 0) notifyItemChanged(familyIdx)
+        }
     }
 
     fun setProgressTarget(modelId: String?) {
@@ -670,7 +718,11 @@ class ModelAdapter(
             val familyIdx = familyIndexOf(modelId)
             if (familyIdx >= 0) {
                 userPinnedTierByFamily[families[familyIdx].familyId] = modelId
-                notifyItemChanged(familyIdx)
+                if (resortFamilies()) {
+                    notifyDataSetChanged()
+                } else {
+                    notifyItemChanged(familyIdx)
+                }
             }
         }
     }
@@ -690,7 +742,26 @@ class ModelAdapter(
     }
 
     private fun rebuildFamilies(models: List<ModelInfo>) {
-        families = ModelFamilyGroup.group(models)
+        baseFamilies = ModelFamilyGroup.group(models)
+        families = baseFamilies
+        resortFamilies()
+    }
+
+    /** Re-sorts families local-first; returns true when visible order changed. */
+    private fun resortFamilies(): Boolean {
+        val oldOrder = families.map { it.familyId }
+        val sorted = ModelFamilyGroup.sortFamiliesLocalFirst(
+            groups = baseFamilies,
+            selectedModelId = currentSelectedId,
+            states = states,
+            pinnedTierByFamily = userPinnedTierByFamily,
+        )
+        families = sorted
+        rebuildFamilyIndex()
+        return oldOrder != sorted.map { it.familyId }
+    }
+
+    private fun rebuildFamilyIndex() {
         familyIndexByModelId.clear()
         families.forEachIndexed { index, group ->
             for (tier in group.tiers) {

@@ -1947,14 +1947,25 @@ class ModelManagerActivity : AppCompatActivity() {
         }
         updateMemoryBudgetVisibility()
         refreshImageParameters()
-        val notice = if (modelAdapter.stateOf(model.id) == ModelRowState.READY ||
+        val isReady = modelAdapter.stateOf(model.id) == ModelRowState.READY ||
             modelAdapter.stateOf(model.id) == ModelRowState.UPDATE_AVAILABLE
-        ) {
+        val isLocalBundleIncomplete = !isReady && model.localBundleDir != null
+        val notice = if (isReady) {
             getString(R.string.model_switched_lazy, ModelFamilyGroup.localizedDisplayName(this, model))
+        } else if (isLocalBundleIncomplete) {
+            getString(
+                R.string.model_local_bundle_missing_hint,
+                model.expertsDirectory ?: "experts",
+                ModelStorage.modelDirFor(applicationContext, model),
+            )
         } else {
             getString(R.string.model_not_downloaded_hint)
         }
-        Toast.makeText(this, notice, Toast.LENGTH_SHORT).show()
+        Toast.makeText(
+            this,
+            notice,
+            if (isLocalBundleIncomplete) Toast.LENGTH_LONG else Toast.LENGTH_SHORT,
+        ).show()
     }
 
     private fun setupOrphanedModelStorage() {
@@ -2706,15 +2717,20 @@ class ModelManagerActivity : AppCompatActivity() {
             return
         }
         if (!model.hasRemoteSources && !model.hasDirectUrls) {
-            Toast.makeText(
-                this,
+            val hint = if (model.localBundleDir != null) {
+                getString(
+                    R.string.model_local_bundle_missing_hint,
+                    model.expertsDirectory ?: "experts",
+                    ModelStorage.modelDirFor(applicationContext, model)
+                )
+            } else {
                 getString(
                     R.string.model_local_gguf_missing_hint,
                     model.ggufFileName,
                     ModelStorage.modelDirFor(applicationContext, model)
-                ),
-                Toast.LENGTH_LONG
-            ).show()
+                )
+            }
+            Toast.makeText(this, hint, Toast.LENGTH_LONG).show()
             return
         }
         if (ModelDownloadController.isRunning) {
@@ -2805,9 +2821,18 @@ class ModelManagerActivity : AppCompatActivity() {
             Toast.makeText(this, R.string.toast_please_wait_model, Toast.LENGTH_SHORT).show()
             return
         }
+        val message = if (model.localBundleDir != null) {
+            getString(
+                R.string.delete_dialog_message_local_bundle,
+                model.displayName,
+                ModelStorage.modelDirFor(this, model)
+            )
+        } else {
+            getString(R.string.delete_dialog_message, model.displayName, model.ggufFileName)
+        }
         AlertDialog.Builder(this)
             .setTitle(R.string.delete_dialog_title)
-            .setMessage(getString(R.string.delete_dialog_message, model.displayName, model.ggufFileName))
+            .setMessage(message)
             .setPositiveButton(R.string.delete) { _, _ -> deleteModelFiles(model) }
             .setNegativeButton(R.string.cancel, null)
             .show()
@@ -2837,9 +2862,9 @@ class ModelManagerActivity : AppCompatActivity() {
                 ModelStorage.effectiveModelStorageMode(applicationContext) ==
                     ModelPrefsStore.MODEL_STORAGE_MODE_DOWNLOADS
             val deletedDir = if (downloadsMode || model.localRelativePath != null) {
-                // Public models directory and scanned local models are
-                // user-managed/shared: remove only this file's payload instead
-                // of wiping a directory that may contain sibling models.
+                // Public models directory and scanned local models/bundles are
+                // user-managed/shared: remove only this entry's payload files
+                // instead of wiping a directory that may contain sibling models.
                 ModelStorage.deleteModelPayload(applicationContext, model)
             } else {
                 dir.exists() && dir.deleteRecursively()

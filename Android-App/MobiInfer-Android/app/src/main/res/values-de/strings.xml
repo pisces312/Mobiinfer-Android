@@ -196,6 +196,8 @@
 <string name="toast_notification_denied">Benachrichtigungsberechtigung verweigert. Der Download läuft weiter, aber du siehst keine Fortschritts-Benachrichtigungen.</string>
 <string name="delete_dialog_title">Modell-Dateien löschen</string>
 <string name="delete_dialog_message">Die Modell-Dateien von %1$s löschen?\n\nGelöscht werden:\n%2$s\n\nDu musst das Modell erneut herunterladen, um es nutzen zu können.</string>
+<string name="delete_dialog_message_local_bundle">Lokale Modellpaket-Dateien von %1$s löschen?\n\nEntfernt das Haupt-GGUF, das Expertenverzeichnis, das Draft-Modell und den Vision-Projektor des Pakets (andere Dateien außerhalb bleiben erhalten).\n\nPaketordner: %2$s</string>
+<string name="model_local_bundle_missing_hint">Dieses lokale Modellpaket wird nicht online geladen. Bitte Experten-Shards (%1$s) und Modelldateien vollständig nach %2$s kopieren.</string>
 <string name="model_files_deleted">Modell-Dateien gelöscht</string>
 <string name="toast_no_files_to_delete">Keine Dateien zum Löschen</string>
 <string name="toast_delete_failed">Löschen fehlgeschlagen: %1$s</string>

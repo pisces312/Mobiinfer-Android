@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.res.Configuration
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -27,6 +28,7 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.core.view.GravityCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -1709,12 +1711,17 @@ class MainActivity : AppCompatActivity() {
         // added through USB / a file manager is visible even if the startup
         // scan has not finished yet.
         lifecycleScope.launch {
-            withContext(Dispatchers.IO) {
+            val (models, localPresentIds) = withContext(Dispatchers.IO) {
                 ScannedModelRegistry.refresh(applicationContext)
+                val available = ModelInfo.availableModelsFor(LlamaEngine.getActiveBackend())
+                val present = HashSet<String>()
+                for (model in available) {
+                    if (LlamaEngine.modelsExist(applicationContext, model)) present.add(model.id)
+                }
+                Pair(ModelFamilyGroup.sortModelsLocalFirst(available) { it.id in present }, present)
             }
             if (isDestroyed || isFinishing) return@launch
             syncSelectedModelUi()
-            val models = ModelInfo.availableModelsFor(LlamaEngine.getActiveBackend())
             val selectedId = LlamaEngine.getSelectedModel(this@MainActivity).id
             val labels = models.map { it.displayName }
             val popup = ListPopupWindow(this@MainActivity)
@@ -1724,6 +1731,18 @@ class MainActivity : AppCompatActivity() {
             ) {
                 override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                     val view = super.getView(position, convertView, parent)
+                    val isLocalPresent = models[position].id in localPresentIds
+                    val tv = view.findViewById<TextView>(R.id.tv_option_text)
+                    tv.text = models[position].displayName
+                    tv.setTypeface(
+                        Typeface.create(tv.typeface, if (isLocalPresent) Typeface.BOLD else Typeface.NORMAL)
+                    )
+                    tv.setTextColor(
+                        ContextCompat.getColor(
+                            this@MainActivity,
+                            if (isLocalPresent) R.color.primary else R.color.settings_text_primary,
+                        )
+                    )
                     view.findViewById<View>(R.id.iv_option_check).visibility =
                         if (models[position].id == selectedId) View.VISIBLE else View.INVISIBLE
                     return view

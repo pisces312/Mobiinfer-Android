@@ -246,4 +246,82 @@ class ModelFamilyGroupTest {
         assertEquals("CPU", ModelFamilyGroup.extractBackendBadge("Qwen3-VL-4B (Q4_K_M, CPU)"))
         assertNull(ModelFamilyGroup.extractBackendBadge("Qwen3-VL-4B (Q4_K_M)"))
     }
+
+    @Test
+    fun isRowLocallyPresentOnlyForUsableLocalWeights() {
+        assertTrue(ModelFamilyGroup.isRowLocallyPresent(ModelRowState.READY))
+        assertTrue(ModelFamilyGroup.isRowLocallyPresent(ModelRowState.UPDATE_AVAILABLE))
+        assertTrue(ModelFamilyGroup.isRowLocallyPresent(ModelRowState.NOT_DOWNLOADED, running = true))
+        assertFalse(ModelFamilyGroup.isRowLocallyPresent(ModelRowState.NOT_DOWNLOADED))
+        assertFalse(ModelFamilyGroup.isRowLocallyPresent(ModelRowState.PAUSED))
+        assertFalse(ModelFamilyGroup.isRowLocallyPresent(ModelRowState.DOWNLOADING))
+    }
+
+    @Test
+    fun localFirstFamilySortingIsStableAndMatchesDisplayedTier() {
+        val groups = listOf(
+            ModelFamilyGroup("g-a", "A", null, listOf(testModel("a1"))),
+            ModelFamilyGroup("g-b", "B", null, listOf(testModel("b1"), testModel("b2"))),
+            ModelFamilyGroup("g-c", "C", null, listOf(testModel("c1"))),
+            ModelFamilyGroup("g-d", "D", null, listOf(testModel("d1"))),
+        )
+        val states = mapOf(
+            "b2" to ModelRowUi(state = ModelRowState.READY),
+            "c1" to ModelRowUi(state = ModelRowState.UPDATE_AVAILABLE),
+            "d1" to ModelRowUi(state = ModelRowState.PAUSED),
+        )
+
+        // Without pins/selection: b (via READY b2, index 1) then c (UPDATE_AVAILABLE, index 2)
+        // come first, followed by non-local a (index 0) then d (index 3) in stable order.
+        val sorted = ModelFamilyGroup.sortFamiliesLocalFirst(
+            groups = groups,
+            selectedModelId = "",
+            states = states,
+        )
+        assertEquals(listOf("g-b", "g-c", "g-a", "g-d"), sorted.map { it.familyId })
+
+        // Pinning an un-downloaded tier b1 on family b makes displayed tier not local -> moves b down.
+        val pinned = ModelFamilyGroup.sortFamiliesLocalFirst(
+            groups = groups,
+            selectedModelId = "",
+            states = states,
+            pinnedTierByFamily = mapOf("g-b" to "b1"),
+        )
+        assertEquals(listOf("g-c", "g-a", "g-b", "g-d"), pinned.map { it.familyId })
+
+        // Loading a local model (running=true) also counts as local-present.
+        val runningState = mapOf("a1" to ModelRowUi(state = ModelRowState.NOT_DOWNLOADED, running = true))
+        val withRunning = ModelFamilyGroup.sortFamiliesLocalFirst(
+            groups = groups,
+            selectedModelId = "a1",
+            states = runningState,
+        )
+        assertEquals("g-a", withRunning.first().familyId)
+    }
+
+    @Test
+    fun flatModelListSortsLocalFirstPreservingRelativeOrder() {
+        val models = listOf(
+            testModel("catalog-1"),
+            testModel("local-1"),
+            testModel("catalog-2"),
+            testModel("local-2"),
+            testModel("catalog-3"),
+        )
+        val localIds = setOf("local-1", "local-2")
+        val sorted = ModelFamilyGroup.sortModelsLocalFirst(models) { it.id in localIds }
+        assertEquals(
+            listOf("local-1", "local-2", "catalog-1", "catalog-2", "catalog-3"),
+            sorted.map { it.id },
+        )
+        // All non-local: order unchanged.
+        assertEquals(models, ModelFamilyGroup.sortModelsLocalFirst(models) { false })
+    }
+
+    private fun testModel(id: String) = ModelInfo(
+        id = id,
+        displayName = id,
+        descriptionResName = id,
+        ggufFileName = "$id.gguf",
+    )
 }

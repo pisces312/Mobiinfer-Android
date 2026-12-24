@@ -240,6 +240,297 @@ class ScannedModelRegistryTest {
         }
     }
 
+    @Test
+    fun ggufReaderReadsFileTypeAndQuantFallbackMapsLlamaFtype() {
+        val bytes = GgufBuilder()
+            .addString("general.architecture", "qwen35moe")
+            .addUint32("general.file_type", 15u)
+            .build()
+        val meta = GgufMetadataReader.read(bytes.inputStream())
+        assertNotNull(meta)
+        assertEquals(15, meta!!.fileType)
+        assertEquals("Q4_K_M", ScannedModelRegistry.quantLabelForFileType(meta.fileType))
+        assertEquals("Q2_K", ScannedModelRegistry.quantLabelForFileType(10))
+        assertEquals("Q3_K_M", ScannedModelRegistry.quantLabelForFileType(12))
+        assertEquals("Q8_0", ScannedModelRegistry.quantLabelForFileType(7))
+        assertEquals("", ScannedModelRegistry.quantLabelForFileType(null))
+        assertEquals("", ScannedModelRegistry.quantLabelForFileType(1024))
+    }
+
+    @Test
+    fun scanRootGroupsUserCopiedQwen35BundleIntoSingleModel() {
+        val root = Files.createTempDirectory("mobiinfer-bundle-qwen35").toFile()
+        try {
+            val bundleDir = File(root, "Qwen3.5-35B-A3B-gguf-hexagon")
+            val mainGguf = writeTestGguf(
+                root,
+                "Qwen3.5-35B-A3B-gguf-hexagon/models/qwen35-les-hexagon.gguf",
+                arch = "qwen35moe",
+                name = "Qwen3.5-35B-A3B",
+                fileType = 15,
+                withThinking = true,
+            )
+            writeTestGguf(
+                root,
+                "Qwen3.5-35B-A3B-gguf-hexagon/models/dspark-Qwen3.5-35B-A3B-Q4_0.gguf",
+                arch = "dflash",
+                name = "Qwen3.5-35B-A3B-DSpark",
+            )
+            writeTestGguf(
+                root,
+                "Qwen3.5-35B-A3B-gguf-hexagon/models/mmproj-Qwen3.5-35B-A3B-Q8_0.gguf",
+                arch = "clip",
+                name = "mmproj",
+            )
+            writeExpertPack(bundleDir, "experts-htp-tiled", layerCount = 4)
+            File(bundleDir, "README.md").writeText("notes")
+            File(bundleDir, "SHA256SUMS").writeText("abc  models/qwen35-les-hexagon.gguf\n")
+            // Standalone GGUF alongside the bundle must still appear.
+            writeTestGguf(root, "gguf/Qwen3-8B-Q4_K_M.gguf", arch = "qwen3", name = "Qwen3 8B")
+
+            val models = ScannedModelRegistry.scanRoot(root)
+            assertEquals(2, models.size)
+
+            val bundle = models.single { it.localBundleDir != null }
+            assertTrue(bundle.id.startsWith("local-"))
+            assertEquals("Qwen3.5-35B-A3B (Q4_K_M, Local)", bundle.displayName)
+            assertEquals("Q4_K_M", bundle.quant)
+            assertEquals("qwen35moe", bundle.architecture)
+            assertTrue(bundle.isHybridGdn)
+            assertTrue(bundle.supportsThinking)
+            assertEquals(
+                "Qwen3.5-35B-A3B-gguf-hexagon/models/qwen35-les-hexagon.gguf",
+                bundle.localRelativePath,
+            )
+            assertEquals("Qwen3.5-35B-A3B-gguf-hexagon", bundle.localBundleDir)
+            assertEquals("models/qwen35-les-hexagon.gguf", bundle.ggufFileName)
+            assertEquals("models/mmproj-Qwen3.5-35B-A3B-Q8_0.gguf", bundle.mmprojFileName)
+            assertTrue(bundle.mmprojOptionalForInference)
+            assertEquals("models/dspark-Qwen3.5-35B-A3B-Q4_0.gguf", bundle.draftFileName)
+            assertTrue(bundle.draftOptionalForInference)
+            assertEquals("experts-htp-tiled", bundle.expertsDirectory)
+            assertEquals(4, bundle.expertsLayerCount)
+            assertFalse(bundle.isTextOnly)
+            assertTrue(ModelStorage.hasVisionSupport(bundleDir, bundle))
+            assertTrue(bundle.isSupportedOn(RuntimeBackend.NPU_HEXAGON))
+            assertFalse(bundle.isSupportedOn(RuntimeBackend.CPU))
+            assertFalse(bundle.hasRemoteSources)
+
+            val expectedTotal = ModelStorage.bundlePayloadBytes(bundleDir, bundle)
+            assertEquals(expectedTotal, bundle.totalBytes)
+            assertEquals(expectedTotal, bundle.installedBytes)
+            assertTrue(bundle.totalBytes > mainGguf.length())
+
+            assertEquals(mainGguf.canonicalFile, ModelStorage.resolveLocalScannedFile(root, bundle.localRelativePath))
+            assertEquals(bundleDir.canonicalFile, ModelStorage.localBundleRootDir(root, bundle))
+            assertTrue(ModelStorage.localModelsExistInRoot(root, bundle))
+            assertEquals(
+                File(bundleDir, bundle.mmprojFileName!!).canonicalFile,
+                ModelStorage.resolveEffectiveMmprojPath(bundleDir, bundle)?.let { File(it).canonicalFile },
+            )
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun localBundleCompletenessTracksExpertShardsAndDeletionSize() {
+        val root = Files.createTempDirectory("mobiinfer-bundle-complete").toFile()
+        try {
+            val bundleDir = File(root, "35B-NPU")
+            writeTestGguf(root, "35B-NPU/models/qwen35-les-hexagon.gguf", "qwen35moe", "Qwen3.5-35B-A3B", fileType = 15)
+            writeTestGguf(root, "35B-NPU/models/dspark-draft.gguf", "dflash", "draft")
+            writeExpertPack(bundleDir, "experts-htp-tiled", layerCount = 3)
+
+            val bundle = ScannedModelRegistry.scanRoot(root).single()
+            assertTrue(ModelStorage.localModelsExistInRoot(root, bundle))
+            val fullBytes = ModelStorage.bundlePayloadBytes(bundleDir, bundle)
+
+            val layer1 = File(bundleDir, "experts-htp-tiled/layer_001.bin")
+            val layer1Size = layer1.length()
+            assertTrue(layer1.delete())
+            assertFalse(ModelStorage.localModelsExistInRoot(root, bundle))
+            assertEquals(layer1, ModelStorage.missingExpertFile(bundleDir, bundle))
+            assertTrue(ModelStorage.bundlePayloadBytes(bundleDir, bundle) < fullBytes)
+
+            layer1.writeBytes(ByteArray(layer1Size.toInt().coerceAtLeast(1)) { 1 })
+            assertTrue(ModelStorage.localModelsExistInRoot(root, bundle))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun scanRootSkipsCatalogOwnedBundlePathsButScansOtherCopies() {
+        val root = Files.createTempDirectory("mobiinfer-bundle-catalog").toFile()
+        try {
+            // Exact catalog layout: owned by built-in qwen35-35b-a3b entry.
+            writeTestGguf(root, "qwen35-35b-a3b/models/qwen35-les-hexagon.gguf", "qwen35moe", "Qwen3.5-35B-A3B", 15)
+            writeTestGguf(root, "qwen35-35b-a3b/models/dspark-Qwen3.5-35B-A3B-Q4_0.gguf", "dflash", "draft")
+            writeExpertPack(File(root, "qwen35-35b-a3b"), "experts-htp-tiled", layerCount = 2)
+
+            val catalogOnly = ScannedModelRegistry.scanRoot(
+                root,
+                ScannedModelRegistry.builtinManagedRelativePaths(),
+            )
+            assertTrue(catalogOnly.isEmpty())
+
+            // Same bundle in a differently named folder must still be found.
+            writeTestGguf(root, "repo-copy/models/qwen35-les-hexagon.gguf", "qwen35moe", "Qwen3.5-35B-A3B", 15)
+            writeTestGguf(root, "repo-copy/models/dspark-Qwen3.5-35B-A3B-Q4_0.gguf", "dflash", "draft")
+            writeExpertPack(File(root, "repo-copy"), "experts-htp-tiled", layerCount = 2)
+
+            val withCopy = ScannedModelRegistry.scanRoot(
+                root,
+                ScannedModelRegistry.builtinManagedRelativePaths(),
+            )
+            assertEquals(1, withCopy.size)
+            assertEquals("repo-copy", withCopy[0].localBundleDir)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun scanRootHandlesRootLevelBundleAndDenseExpertsVariant() {
+        val root = Files.createTempDirectory("mobiinfer-bundle-root").toFile()
+        try {
+            writeTestGguf(root, "models/qwen35-les-hexagon.gguf", "qwen35moe", "Qwen3.5-35B-A3B", 15)
+            writeExpertPack(root, "experts-htp-tiled", layerCount = 2)
+
+            val rootBundle = ScannedModelRegistry.scanRoot(root).single()
+            assertEquals(".", rootBundle.localBundleDir)
+            assertEquals("models/qwen35-les-hexagon.gguf", rootBundle.ggufFileName)
+            assertEquals(root.canonicalFile, ModelStorage.localBundleRootDir(root, rootBundle))
+            assertTrue(ModelStorage.localModelsExistInRoot(root, rootBundle))
+        } finally {
+            root.deleteRecursively()
+        }
+
+        val nestedRoot = Files.createTempDirectory("mobiinfer-bundle-dense").toFile()
+        try {
+            val bundleDir = File(nestedRoot, "minicpm-q2k")
+            writeTestGguf(nestedRoot, "minicpm-q2k/dense/minicpm47-q2kdense.gguf", "minicpmv", "MiniCPM-V-4.7", 10)
+            writeTestGguf(nestedRoot, "minicpm-q2k/dense/dspark-MiniCPM-V-4_7-q2k.gguf", "dflash", "DSpark")
+            writeExpertPack(bundleDir, "experts", layerCount = 2)
+
+            val bundle = ScannedModelRegistry.scanRoot(nestedRoot).single()
+            assertEquals("minicpm-q2k", bundle.localBundleDir)
+            assertEquals("dense/minicpm47-q2kdense.gguf", bundle.ggufFileName)
+            assertEquals("dense/dspark-MiniCPM-V-4_7-q2k.gguf", bundle.draftFileName)
+            assertEquals("experts", bundle.expertsDirectory)
+            assertEquals(null, bundle.mmprojFileName)
+            assertTrue(bundle.isTextOnly)
+            assertEquals("Q2_K", bundle.quant)
+            assertTrue(ModelStorage.localModelsExistInRoot(nestedRoot, bundle))
+        } finally {
+            nestedRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun scanRootDoesNotInventBundlesFromLooseExpertsOrDraftOnlyFolders() {
+        val root = Files.createTempDirectory("mobiinfer-bundle-negative").toFile()
+        try {
+            // Experts shards WITHOUT manifest.json: main GGUF stays a standalone entry.
+            writeTestGguf(root, "no-manifest/models/model-q4_k_m.gguf", "llama", "Plain 7B")
+            val noManifestExperts = File(root, "no-manifest/experts-htp-tiled").apply { mkdirs() }
+            File(noManifestExperts, "layer_000.bin").writeBytes(byteArrayOf(1, 2, 3))
+
+            // Experts with manifest but ONLY a draft GGUF (dense missing): no card at all.
+            val draftOnly = File(root, "draft-only").apply { mkdirs() }
+            writeTestGguf(root, "draft-only/models/dspark-only.gguf", "dflash", "Draft")
+            writeExpertPack(draftOnly, "experts-htp-tiled", layerCount = 2)
+
+            // Standalone draft GGUF outside any bundle must also be skipped.
+            writeTestGguf(root, "loose/Qwen4-35B-A3B-Dflash2-Q4_0.gguf", "dflash", "Draft")
+
+            val models = ScannedModelRegistry.scanRoot(root)
+            assertEquals(1, models.size)
+            assertEquals("Plain 7B (Q4_K_M, Local)", models[0].displayName)
+            assertEquals("no-manifest/models/model-q4_k_m.gguf", models[0].localRelativePath)
+            assertEquals(null, models[0].localBundleDir)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun scannedLocalBundleResolvesForNpuAndNotForCpu() {
+        val bundle = ModelInfo(
+            id = "local-bundle0001",
+            displayName = "Qwen3.5-35B-A3B (Q4_K_M, Local)",
+            descriptionResName = "Local NPU bundle",
+            ggufFileName = "models/qwen35-les-hexagon.gguf",
+            mmprojFileName = "models/mmproj.gguf",
+            mmprojOptionalForInference = true,
+            ggufBytes = 100L,
+            totalBytes = 500L,
+            expertsDirectory = "experts-htp-tiled",
+            expertsLayerCount = 40,
+            draftFileName = "models/dspark.gguf",
+            draftOptionalForInference = true,
+            storageDirName = "local-bundle0001",
+            quant = "Q4_K_M",
+            architecture = "qwen35moe",
+            localRelativePath = "custom-b/models/qwen35-les-hexagon.gguf",
+            localBundleDir = "custom-b",
+        )
+        ScannedModelRegistry.replaceModelsForTesting(listOf(bundle))
+        try {
+            val npu = ModelInfo.findModelFor(bundle.id, RuntimeBackend.NPU_HEXAGON)
+            assertNotNull(npu)
+            assertEquals("experts-htp-tiled", npu!!.expertsDirectory)
+            assertEquals("custom-b", npu.localBundleDir)
+            assertEquals("models/dspark.gguf", npu.draftFileName)
+            assertEquals("models/mmproj.gguf", npu.mmprojFileName)
+            assertEquals(500L, npu.installedBytes)
+            assertNull(ModelInfo.findModelFor(bundle.id, RuntimeBackend.CPU))
+            assertTrue(
+                ModelInfo.availableModelsFor(RuntimeBackend.NPU_HEXAGON).any { it.id == bundle.id }
+            )
+            assertFalse(
+                ModelInfo.availableModelsFor(RuntimeBackend.GPU_VULKAN).any { it.id == bundle.id }
+            )
+        } finally {
+            ScannedModelRegistry.replaceModelsForTesting(emptyList())
+        }
+    }
+
+    private fun writeTestGguf(
+        root: File,
+        relative: String,
+        arch: String,
+        name: String,
+        fileType: Int = 15,
+        withThinking: Boolean = false,
+    ): File {
+        val file = File(root, relative)
+        file.parentFile?.mkdirs()
+        file.writeBytes(
+            GgufBuilder()
+                .addString("general.architecture", arch)
+                .addString("general.name", name)
+                .addUint32("general.file_type", fileType.toUInt())
+                .apply {
+                    if (withThinking) {
+                        addString("tokenizer.chat_template", "{% if enable_thinking %}think{% endif %}")
+                    }
+                }
+                .build()
+        )
+        return file
+    }
+
+    private fun writeExpertPack(bundleDir: File, expertsDirName: String, layerCount: Int) {
+        val expertsDir = File(bundleDir, expertsDirName).apply { mkdirs() }
+        File(expertsDir, "manifest.json").writeText("{}")
+        for (i in 0 until layerCount) {
+            File(expertsDir, "layer_%03d.bin".format(java.util.Locale.ROOT, i))
+                .writeBytes(byteArrayOf(i.toByte(), 1, 2, 3))
+        }
+    }
+
     /** Tiny little-endian GGUF v3 header/metadata writer for unit tests. */
     private class GgufBuilder {
         private val kvs = ArrayList<(ByteArrayOutputStream) -> Unit>()
