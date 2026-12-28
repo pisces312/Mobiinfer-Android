@@ -70,6 +70,10 @@ object ScannedModelRegistry {
     fun availableModelsFor(backend: RuntimeBackend): List<ModelInfo> =
         models.filter { it.isSupportedOn(backend) }.map { it.resolvedForBackend(backend) }
 
+    internal fun localStorageDirNames(): Set<String> = models.mapNotNullTo(mutableSetOf()) {
+        it.localRelativePath?.substringBefore('/', "")?.takeIf(String::isNotEmpty)
+    }
+
     internal fun replaceModelsForTesting(list: List<ModelInfo>) {
         models = list
     }
@@ -115,6 +119,7 @@ object ScannedModelRegistry {
     @Synchronized
     fun refresh(context: Context): List<ModelInfo> {
         val appContext = context.applicationContext
+        val mode = ModelStorage.effectiveModelStorageMode(appContext)
         val root = ModelStorage.modelDirFile(appContext)
         val scanned = try {
             scanRoot(root, builtinManagedRelativePaths())
@@ -123,8 +128,9 @@ object ScannedModelRegistry {
             emptyList()
         }
         Log.i(TAG, "Scanned ${scanned.size} local GGUF model(s) under ${root.absolutePath}")
+        if (mode != ModelStorage.effectiveModelStorageMode(appContext)) return models
         models = scanned
-        persistSnapshot(appContext, scanned)
+        persistSnapshot(appContext, mode, scanned)
         return scanned
     }
 
@@ -150,6 +156,7 @@ object ScannedModelRegistry {
         val candidates = ArrayList<Pair<File, String>>()
         val visitedDirs = ArrayList<Pair<File, String>>()
 
+        val visited = HashSet<File>()
         val queue = ArrayDeque<Pair<File, Int>>()
         queue.add(rootCanonical to 0)
         while (queue.isNotEmpty()) {
@@ -168,6 +175,7 @@ object ScannedModelRegistry {
             if (dirCanonical != rootCanonical && !dirCanonical.absolutePath.startsWith(rootPrefix)) {
                 continue // Ignore symlinked directories escaping the model root.
             }
+            if (dirCanonical != dir.absoluteFile || !visited.add(dirCanonical)) continue
             val dirRelative = if (dirCanonical == rootCanonical) {
                 ""
             } else {
@@ -197,7 +205,8 @@ object ScannedModelRegistry {
                 val canonicalPath = canonical.absolutePath
                 if (canonicalPath != rootCanonical.absolutePath && !canonicalPath.startsWith(rootPrefix)) continue
                 val relative = canonicalPath.removePrefix(rootPrefix).replace(File.separatorChar, '/')
-                if (relative.isBlank() || relative in reservedRelativePaths) continue
+                if (canonical != child.absoluteFile || relative in reservedRelativePaths) continue
+                if (readMetadataCached(canonical) == null) continue
                 candidates.add(canonical to relative)
             }
         }
@@ -211,7 +220,7 @@ object ScannedModelRegistry {
         val standalone = candidates
             .filter { it.second !in consumedRelPaths }
             .mapNotNull { (file, relative) ->
-                val model = buildScannedModel(file, relative)
+                val model = buildScannedModel(file, relative) ?: return@mapNotNull null
                 if (model.architecture in DRAFT_ARCHITECTURES) null else model
             }
         return (bundles + standalone).sortedBy { it.localRelativePath }
@@ -224,16 +233,16 @@ object ScannedModelRegistry {
 
     private fun isDraftGguf(file: File): Boolean {
         if (isDraftFileName(file.name)) return true
-        val arch = readMetadataCached(file).architecture?.lowercase(Locale.US)
+        val arch = readMetadataCached(file)?.architecture?.lowercase(Locale.US)
         return arch in DRAFT_ARCHITECTURES
     }
 
-    private fun readMetadataCached(file: File): GgufMetadataReader.Metadata {
+    private fun readMetadataCached(file: File): GgufMetadataReader.Metadata? {
         val size = file.length()
         val modified = file.lastModified()
         val cacheKey = file.absolutePath
         return metadataCache[cacheKey]?.takeIf { it.size == size && it.lastModified == modified }?.metadata
-            ?: (GgufMetadataReader.read(file) ?: GgufMetadataReader.Metadata()).also { metadata ->
+            ?: GgufMetadataReader.read(file)?.also { metadata ->
                 if (metadataCache.size >= METADATA_CACHE_LIMIT) metadataCache.clear()
                 metadataCache[cacheKey] = MetadataCacheEntry(size, modified, metadata)
             }
@@ -273,6 +282,7 @@ object ScannedModelRegistry {
             }
             val expertsDirs = children.filter { child ->
                 child.isDirectory &&
+                    ModelStorage.resolveLocalScannedFile(dir, child.name) != null &&
                     !child.name.startsWith(".") &&
                     child.name.lowercase(Locale.US).let { it == "experts" || it.startsWith("experts-") }
             }.sortedBy { it.name }
@@ -308,7 +318,7 @@ object ScannedModelRegistry {
                 val mmprojRelToBundle = mmprojFile?.let { relativeInside(dir, it) }
 
                 val bundleRelDir = dirRel.ifEmpty { "." }
-                val meta = readMetadataCached(mainFile)
+                val meta = readMetadataCached(mainFile) ?: continue
                 val architecture = meta.architecture?.lowercase(Locale.US)
                 val quant = extractQuant(mainFile.name).ifEmpty { quantLabelForFileType(meta.fileType) }
                 val baseName = preferredDisplayNames[mainFile.name.lowercase(Locale.US)]
@@ -326,7 +336,10 @@ object ScannedModelRegistry {
                     displayName = displayName.removeSuffix(")") + " · $folderLabel)"
                 }
 
-                val expertsTotalBytes = expertsDir.walkTopDown().sumOf { if (it.isFile) it.length() else 0L }
+                val expertsTotalBytes = expertsDir.listFiles().orEmpty().sumOf {
+                    val file = ModelStorage.resolveLocalScannedFile(expertsDir, it.name)
+                    if (file?.isFile == true) file.length() else 0L
+                }
                 val totalBytes = mainFile.length() + expertsTotalBytes +
                     (draftFile?.length() ?: 0L) + (mmprojFile?.length() ?: 0L)
                 val description = buildString {
@@ -431,11 +444,11 @@ object ScannedModelRegistry {
         }
     }
 
-    private fun buildScannedModel(file: File, relativePath: String): ModelInfo {
+    private fun buildScannedModel(file: File, relativePath: String): ModelInfo? {
         val size = file.length()
-        val meta = readMetadataCached(file)
+        val meta = readMetadataCached(file) ?: return null
         val architecture = meta.architecture?.lowercase(Locale.US)
-        val quant = extractQuant(file.name)
+        val quant = extractQuant(file.name).ifEmpty { quantLabelForFileType(meta.fileType) }
         val baseName = preferredDisplayNames[file.name.lowercase(Locale.US)]
             ?: meta.name
             ?: meta.basename
@@ -566,9 +579,8 @@ object ScannedModelRegistry {
         return array.toString()
     }
 
-    private fun persistSnapshot(context: Context, list: List<ModelInfo>) {
+    private fun persistSnapshot(context: Context, mode: String, list: List<ModelInfo>) {
         try {
-            val mode = ModelStorage.effectiveModelStorageMode(context)
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val json = serializeSnapshot(list)
             if (prefs.getString(KEY_SNAPSHOT_JSON, null) == json &&

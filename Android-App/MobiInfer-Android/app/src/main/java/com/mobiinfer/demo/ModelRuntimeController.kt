@@ -2,6 +2,7 @@ package com.mobiinfer.demo
 
 import android.content.Context
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -114,10 +115,12 @@ class ModelRuntimeController private constructor(private val appContext: Context
                 _operation.value = ModelRuntimeTogglePolicy.Operation.STARTING
                 try {
                     startModelLocked(target)
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     Log.e(TAG, "Manual model start failed", e)
-                    runCatching { engine.unloadModel() }
-                    runCatching { engine.resetToInitialized() }
+                    runCatchingNonCancellation { engine.unloadModel() }
+                    runCatchingNonCancellation { engine.resetToInitialized() }
                     StartResult(StartOutcome.FAILED, target.id, target.displayName, e)
                 } finally {
                     _operation.value = ModelRuntimeTogglePolicy.Operation.NONE
@@ -212,6 +215,8 @@ class ModelRuntimeController private constructor(private val appContext: Context
                 _operation.value = ModelRuntimeTogglePolicy.Operation.STOPPING
                 try {
                     stopModelLocked()
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     Log.e(TAG, "Manual model stop failed", e)
                     StopResult(StopOutcome.FAILED, e)

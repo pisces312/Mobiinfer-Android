@@ -76,6 +76,7 @@ class ScannedModelRegistryTest {
             // Helper / empty / partial / hidden / reserved directory files.
             writeGguf("custom/mmproj-f16.gguf", "clip", "mmproj")
             File(root, "custom/empty.gguf").writeBytes(ByteArray(0))
+            File(root, "custom/invalid.gguf").writeText("not a GGUF file")
             File(root, "custom/download.gguf.tmp").writeText("tmp")
             writeGguf(".hidden/secret.gguf", "llama", "Secret")
             writeGguf("shared/shared-model.gguf", "llama", "Shared")

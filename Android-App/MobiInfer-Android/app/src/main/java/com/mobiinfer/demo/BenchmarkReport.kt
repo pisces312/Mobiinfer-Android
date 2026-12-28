@@ -47,7 +47,7 @@ data class BenchmarkReport(
         val tokens: String,
         val totalTime: String,
         val unavailable: String,
-        val peakRam: String = "Peak RAM",
+        val peakRam: String = "Peak Process RSS",
         val thermal: String = "Thermal",
     )
 
@@ -116,7 +116,7 @@ data class BenchmarkReport(
             append("| Decode | **").append(decStr).append("** (").append(generatedTokens).append(" tok) |\n")
             append("| Total Tokens | ").append(totalTokens).append(" |\n")
             append("| Wall Time | ").append(totalSec).append(" |\n")
-            append("| Peak RAM | ").append(ramStr).append(" |\n")
+            append("| Peak Process RSS | ").append(ramStr).append(" |\n")
             append("| Thermal | ").append(escapeMarkdownCell(thermStr)).append(" |\n")
         }
         return RuntimeLogBuffer.redactSensitive(md)

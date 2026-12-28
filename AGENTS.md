@@ -3,8 +3,8 @@
 本仓库是 `pisces312/Mobiinfer-Android` 个人 fork，上游为 `IPADS-SAI/Mobiinfer-Android`。
 
 - 设计/计划文档：`D:\workspace\design\mobiinf\PLAN.md`（本地 Windows 路径；修改代码或讨论方案前先阅读）。
-- 当前功能分支：`feat/external-models-dir`（基于 fork 的 `main`）；上游同步集成分支：`feat/sync-upstream-v0.5.12`（合并上游 `v0.5.12`）。
-- 当前目标：在 Android App 中支持把手机 `Download/models` 作为模型存储目录，并注册本地 Qwen3.5-4B / Qwen3.5-9B GGUF 条目。
+- fork 的 `main` 集成上游 v0.5.13 和本地模型目录功能。提交上游使用独立的 `feat/android-download-models` 分支。
+- fork 默认尝试从 `Download/models` 扫描本地 GGUF。未授权时回退应用内部目录，在模型管理页可切换存储位置。
 - 本地测试模型（Windows 侧语言模型已于 2026-12-24 迁移到 `E:\llm-models`）：`E:\llm-models\qwen3-5-4B-Q4_K_M.gguf`、`E:\llm-models\Qwen3.5-9B-GGUF\Qwen3.5-9B-UD-Q4_K_XL.gguf`；Hexagon NPU MoE bundle 样例在 `E:\llm-models\Qwen3.5-35B-A3B-gguf-hexagon`（手机端对应 `Download/models/`）。
 - Git 约定：`origin` 指向个人 fork，`upstream` 指向原仓库；commit / push 前必须先征得用户确认。
 - 真机实测记录与截图：`D:\workspace\design\mobiinf\benchmark-2026-12-24-1214.md`、`D:\workspace\design\mobiinf\benchmark-2026-12-24-1214.png`。
@@ -30,19 +30,19 @@
   - zh：`模型尚未加载：请先点顶部电源按钮启动模型或回聊天页发送一条消息加载模型，加载完成后再运行性能自测`
   - en：`Model not loaded yet. Send a message in the chat screen to load the model first, then run the benchmark.`
   - de：`Modell noch nicht geladen. Sende zuerst im Chat eine Nachricht, um das Modell zu laden, und starte dann den Benchmark.`
-- `ModelManagerActivity.onRunBenchmarkClicked()` 与自测弹窗内重新测试入口的 `benchmark_model_not_loaded` Toast 时长均为 `LENGTH_LONG`。
+- 性能自测未加载提示由 `ModelDiagnosticsAndBenchmarkCoordinator` 显示。报告的 Peak Process RSS 字段取自进程内存指标，不代表模型的总物理占用。
 
 ## 本地不编译 native code 的构建方式
 
-- 原生库来源：官方 `IPADS-SAI/Mobiinfer-Android` v0.5.12 debug APK 的 `lib/arm64-v8a/*.so`（共 31 个，包含 Hexagon NPU、HTP skels、Vulkan 和图像生成库）。
+- 原生库来源：官方 `IPADS-SAI/Mobiinfer-Android` v0.5.13 debug APK 的 `lib/arm64-v8a/*.so`（共 31 个，包含 Hexagon NPU、HTP skels、Vulkan 和图像生成库）。
 - 原生库存放目录（已加入 `.gitignore`，**不要提交入库**）：
-  `Android-App/MobiInfer-Android/official-release-libs/v0.5.12/arm64-v8a/`
+  `Android-App/MobiInfer-Android/official-release-libs/v0.5.13/arm64-v8a/`
 - 从官方 APK 重新填充目录（PowerShell）：
 
 ```powershell
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$apk = 'E:\downloads\MobiInfer-Android-v0.5.12-debug.apk'
-$dst = 'D:\3rd-party-projects\Mobiinfer-Android\Android-App\MobiInfer-Android\official-release-libs\v0.5.12\arm64-v8a'
+$apk = 'E:\downloads\mobiinfer-upstream-v0.5.13\MobiInfer-Android-v0.5.13-debug.apk'
+$dst = 'D:\3rd-party-projects\Mobiinfer-Android\Android-App\MobiInfer-Android\official-release-libs\v0.5.13\arm64-v8a'
 New-Item -ItemType Directory -Force -Path $dst | Out-Null
 $zip = [IO.Compression.ZipFile]::OpenRead($apk)
 foreach ($e in $zip.Entries) {
@@ -69,7 +69,7 @@ Set-Location 'D:\3rd-party-projects\Mobiinfer-Android\Android-App\MobiInfer-Andr
 & 'D:\dev\gradle-9.6.1\bin\gradle.bat' :app:testDebugUnitTest :app:assembleDebug --console=plain
 ```
 
-- 产物：debug 为 `Android-App/MobiInfer-Android/app/build/outputs/apk/debug/MobiInfer-Android-v0.5.12-debug.apk`；release 为 `Android-App/MobiInfer-Android/app/build/outputs/apk/release/MobiInfer-Android-v0.5.12-release.apk`（APK 文件名由 `app/build.gradle.kts` 统一加上 `rootProject.name` + 版本号 + 构建类型前缀）。
+- 产物：debug 为 `Android-App/MobiInfer-Android/app/build/outputs/apk/debug/MobiInfer-Android-v0.5.13-debug.apk`；release 为 `Android-App/MobiInfer-Android/app/build/outputs/apk/release/MobiInfer-Android-v0.5.13-release.apk`（APK 文件名由 `app/build.gradle.kts` 统一加上 `rootProject.name` + 版本号 + 构建类型前缀）。
 - 临时覆盖原生库目录时可用 `-PofficialReleaseLibsDir=<包含 arm64-v8a 的根目录>`，或 `-PofficialReleaseApk=<官方 APK 路径>`（解压到 `app/build/official-release-libs`）。两者都未提供且项目本地目录不存在时，才回退到原来的本地 native 构建流程。
 
 ## 正式版（release）签名
@@ -92,7 +92,7 @@ Set-Location 'D:\3rd-party-projects\Mobiinfer-Android\Android-App\MobiInfer-Andr
 & 'D:\dev\gradle-9.6.1\bin\gradle.bat' :app:assembleRelease --console=plain
 ```
 
-- 正式版产物：`Android-App/MobiInfer-Android/app/build/outputs/apk/release/MobiInfer-Android-v0.5.12-release.apk`。交付前必须用 `apksigner verify --verbose --print-certs <apk>` 验签（`D:\dev\android_sdk\build-tools\37.0.0\apksigner.bat`），确认 `Verifies` 且签名证书为用户 release 证书（用户当前正式证书 DN 为 `CN=pisces312, O=pisces312`，证书 SHA-256 `abadebd2fc9523628b5dacfa0fb40f652df0e161b71820c7a4b5a40653ee0b90`；与上游官方正式证书 `CN=MobiInfer` / `01e0352b...` 不同）；若任一变量缺失，Gradle 会静默产出未签名 APK，此时不能作为正式版交付。
+- 正式版产物：`Android-App/MobiInfer-Android/app/build/outputs/apk/release/MobiInfer-Android-v0.5.13-release.apk`。交付前必须用 `apksigner verify --verbose --print-certs <apk>` 验签（`D:\dev\android_sdk\build-tools\37.0.0\apksigner.bat`），确认 `Verifies` 且签名证书为用户 release 证书（用户当前正式证书 DN 为 `CN=pisces312, O=pisces312`，证书 SHA-256 `abadebd2fc9523628b5dacfa0fb40f652df0e161b71820c7a4b5a40653ee0b90`；与上游官方正式证书 `CN=MobiInfer` / `01e0352b...` 不同）；若任一变量缺失，Gradle 会静默产出未签名 APK，此时不能作为正式版交付。
 
 ### 包名与签名冲突规则（重要，勿混淆）
 
@@ -157,3 +157,4 @@ To conserve context space, load these resources as needed:
 - [Jinja engine](common/jinja/README.md)
 - [How to add a new model](docs/development/HOWTO-add-model.md)
 - [PR template](.github/pull_request_template.md)
+- [Negative results & hardware invariants](docs/mobiinfer-negative-results.md) - verified dead ends, falsified hypotheses, and hard engine/HTP/UFS invariants
