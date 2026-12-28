@@ -83,6 +83,7 @@ class ModelManagerActivity : AppCompatActivity() {
     private lateinit var localApiController: LocalApiSettingsController
     private lateinit var imageApiController: ImageApiSettingsController
     private lateinit var agentToolsController: AgentToolsSettingsController
+    private lateinit var backgroundSettingsController: BackgroundSettingsController
 
     private var lastRunningModelId: String? = null
     private var pendingDownloadModelId: String? = null
@@ -273,6 +274,7 @@ class ModelManagerActivity : AppCompatActivity() {
         setupRuntimeLogs()
         setupModelRuntimeToggle()
         setupDebugLogs()
+        backgroundSettingsController = BackgroundSettingsController(this)
 
         val probed = LlamaEngine.isBackendProbed()
         val npuSupported = probed && LlamaEngine.getActiveBackend().isHexagonNpu
@@ -2437,6 +2439,9 @@ class ModelManagerActivity : AppCompatActivity() {
         }
         imageApiController.refresh()
         agentToolsController.refresh()
+        if (::backgroundSettingsController.isInitialized) {
+            backgroundSettingsController.refresh()
+        }
         refreshStates()
     }
 
@@ -2468,6 +2473,9 @@ class ModelManagerActivity : AppCompatActivity() {
         }
         if (::agentToolsController.isInitialized) {
             agentToolsController.dismissDialogs()
+        }
+        if (::backgroundSettingsController.isInitialized) {
+            backgroundSettingsController.onDestroy()
         }
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         super.onDestroy()

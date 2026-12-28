@@ -23,6 +23,9 @@
     <!-- Android 13+: notification posting now requires runtime consent;
          we ask for it the first time the user taps "下载". -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Settings > Background running: lets the user grant battery-optimization
+         exemption through the system confirmation dialog directly. -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- Saving a generated picture to the gallery. Android 10+ writes through
          MediaStore and needs no permission; the scoped maxSdkVersion keeps
          older devices working without asking for broad storage access. -->
