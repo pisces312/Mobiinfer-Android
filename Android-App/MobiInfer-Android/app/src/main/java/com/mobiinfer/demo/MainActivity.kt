@@ -1589,9 +1589,12 @@ class MainActivity : AppCompatActivity() {
                 )
             }
         }
-        findViewById<View>(R.id.btn_check_update).setOnClickListener {
-            drawerLayout.closeDrawers()
-            otaUpdateCoordinator.checkForUpdates(manual = true)
+        findViewById<View>(R.id.btn_check_update).apply {
+            visibility = if (otaUpdateCoordinator.isEnabled) View.VISIBLE else View.GONE
+            setOnClickListener {
+                drawerLayout.closeDrawers()
+                otaUpdateCoordinator.checkForUpdates(manual = true)
+            }
         }
 
         etInput.setOnFocusChangeListener { _, hasFocus ->

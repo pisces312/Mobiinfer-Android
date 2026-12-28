@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="fork_debug_app_name">MobiInfer 测试版</string>
     <string name="debug_log_viewer_title">调试日志</string>
     <string name="debug_log_viewer_hint">包含应用日志及上次异常退出记录。可长按选择文本，或点“复制全部”。</string>
     <string name="debug_log_copy">复制全部</string>

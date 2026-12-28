@@ -386,9 +386,9 @@ android {
 
     buildTypes {
         debug {
-            // Debug builds ship on their own update channel (see update.json's
-            // "debug" block); the suffix keeps them distinguishable on-device.
+            applicationIdSuffix = ".debug"
             versionNameSuffix = "-debug"
+            resValue("string", "update_manifest_url", "")
             // Default debug APK: R8 code shrinking only; do not shrink resources
             // and keep readable/JNI-safe names (see proguard-rules-debug.pro).
             isMinifyEnabled = true

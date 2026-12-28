@@ -34,8 +34,11 @@ internal class OtaUpdateCoordinator(
     private var updateProgressDialog: AlertDialog? = null
     private var pendingInstall: File? = null
 
+    val isEnabled: Boolean
+        get() = activity.getString(R.string.update_manifest_url).isNotBlank()
+
     fun checkForUpdates(manual: Boolean) {
-        if (!shouldRunCheck(manual, updateCheckStarted)) return
+        if (!isEnabled || !shouldRunCheck(manual, updateCheckStarted)) return
         if (manual) {
             Toast.makeText(activity, R.string.update_checking, Toast.LENGTH_SHORT).show()
         } else {
@@ -59,6 +62,7 @@ internal class OtaUpdateCoordinator(
      * the cached APK because the process may have died or cache cleared.
      */
     fun retryPendingInstall() {
+        if (!isEnabled) return
         val apk = pendingInstall
             ?: updaterPrefs().getString(KEY_PENDING_APK, null)?.let(::File)
             ?: return

@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="fork_debug_app_name">MobiInfer Test</string>
     <string name="debug_log_viewer_title">Debug logs</string>
     <string name="debug_log_viewer_hint">Includes app logs and the latest abnormal-exit report. Long-press to select text, or tap “Copy all”.</string>
     <string name="debug_log_copy">Copy all</string>
