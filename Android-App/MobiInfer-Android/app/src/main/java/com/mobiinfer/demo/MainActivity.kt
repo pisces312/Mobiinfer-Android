@@ -185,6 +185,7 @@ class MainActivity : AppCompatActivity() {
             },
             onDownloadCompleted = { modelId -> loadModelThenSend(modelId) },
             onFocusInput = { etInput.requestFocus() },
+            selectedModelId = { LlamaEngine.getSelectedModel(applicationContext).id },
         )
     }
     internal val inlineDownloadCoordinator: InlineDownloadCoordinator by inlineDownloadCoordinatorDelegate
@@ -477,6 +478,9 @@ class MainActivity : AppCompatActivity() {
             onShowLoading = { show -> showLoading(show) },
             onToolbarModelSelected = {
                 syncSelectedModelUi()
+                if (inlineDownloadCoordinatorDelegate.isInitialized()) {
+                    inlineDownloadCoordinator.onModelSelectionChanged(LlamaEngine.getSelectedModel(applicationContext).id)
+                }
                 // Switching back to the resident model emits no new ModelReady.
                 restorePendingConversationIfReady()
             },
@@ -615,6 +619,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         setContentView(R.layout.activity_main)
+        lifecycleScope.launch {
+            (application as MiniCPMApplication).isInBackground.collect { inBackground ->
+                if (inBackground && navigatingInternalActivity) requestGenerationStop()
+            }
+        }
         updateWindowOrientation(resources.configuration)
         findViewById<AdaptiveColumnLayout>(R.id.main_column).maxWidthDp = 640
 
@@ -667,6 +676,12 @@ class MainActivity : AppCompatActivity() {
             openFreshDraft()
         }
 
+        lifecycleScope.launch {
+            HtpLifecycleDefenseManager.thermalUnloadEvents.collect {
+                if (isDestroyed || isFinishing) return@collect
+                handleForegroundThermalUnload()
+            }
+        }
         setupClickListeners()
         initEngine()
 
@@ -1274,7 +1289,7 @@ class MainActivity : AppCompatActivity() {
     private fun persistDuringStreaming() = conversationDrawerController.persistDuringStreaming()
 
     private fun restorePendingConversationIfReady(): Boolean {
-        if (!pendingRestore || !::engine.isInitialized ||
+        if (!pendingRestore || isGenerationActive() || !::engine.isInitialized ||
             !MainActivityLifecycleGuard.shouldRunObserverContextSync(
                 engineIsReady = engine.isReady,
                 engineLoadedModelId = loadedModelId,
@@ -1573,7 +1588,8 @@ class MainActivity : AppCompatActivity() {
             if (exportConversationJob?.isActive == true) return@setOnClickListener
             val conversationId = currentConversationId
             val messagesSnapshot = messages.toList()
-            val modelName = LlamaEngine.getSelectedModel(applicationContext).displayName
+            val model = LlamaEngine.getSelectedModel(applicationContext)
+        val modelName = if (model.isLocal) ModelFamilyGroup.localizedDisplayName(this, model) else model.displayName
             val appCtx = applicationContext
             exportConversationJob = lifecycleScope.launch {
                 val storedMeta = withContext(ConversationStore.ioDispatcher) {
@@ -2030,7 +2046,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun syncSelectedModelUi() {
-        val modelName = LlamaEngine.getSelectedModel(applicationContext).displayName
+        val model = LlamaEngine.getSelectedModel(applicationContext)
+        val modelName = if (model.isLocal) ModelFamilyGroup.localizedDisplayName(this, model) else model.displayName
         val switchHint = getString(R.string.select_model_named, modelName)
         tvTitleModel.text = getString(R.string.model_label, modelName)
         tvTitleModel.contentDescription = switchHint
@@ -2043,15 +2060,31 @@ class MainActivity : AppCompatActivity() {
         btnModelSelect.isEnabled = false
         lifecycleScope.launch {
             try {
-                val models = withContext(Dispatchers.IO) {
-                    ScannedModelRegistry.refresh(applicationContext)
-                    val available = ModelInfo.availableModelsFor(LlamaEngine.getActiveBackend())
-                    ModelFamilyGroup.sortModelsLocalFirst(available) {
-                        it.id == LlamaEngine.loadedModelId || ModelStorage.modelsExist(applicationContext, it)
+                try {
+                    LlamaEngine.awaitBackendProbed()
+                } catch (error: IllegalStateException) {
+                    Log.w(TAG, "Using the fallback catalog for the model selector", error)
+                }
+                val backend = LlamaEngine.getActiveBackend()
+                val context = applicationContext
+                val models = try {
+                    withContext(Dispatchers.IO) {
+                        ScannedModelRegistry.refresh(context)
+                        val available = ModelInfo.availableModelsFor(backend) { true }
+                        ModelFamilyGroup.sortModelsLocalFirst(available) {
+                            it.id == LlamaEngine.loadedModelId || ModelStorage.modelsExist(context, it)
+                        }
                     }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    Log.w(TAG, "Local model refresh failed before opening selector", error)
+                    ModelInfo.availableModelsFor(backend) { true }
                 }
                 syncSelectedModelUi()
-                if (isActivityResumed) modelSessionCoordinator.showModelSelector(btnModelSelect, models)
+                if (isActivityResumed && !isFinishing && !isDestroyed) {
+                    modelSessionCoordinator.showModelSelector(findViewById(R.id.toolbar), models)
+                }
             } finally {
                 btnModelSelect.isEnabled = true
             }
@@ -2241,7 +2274,7 @@ class MainActivity : AppCompatActivity() {
         attachedDoc: DocumentTextExtractor.ExtractedDocument? = null,
     ) = modelSessionCoordinator.beginModelFlow(userMsg, imageRequest, attachedDoc)
 
-    private fun showDownloadPrompt(model: ModelInfo = LlamaEngine.getSelectedModel(applicationContext)) {
+    private fun showDownloadPrompt(model: ModelInfo) {
         inlineDownloadCoordinator.showDownloadPrompt(model)
     }
 
@@ -2327,6 +2360,7 @@ class MainActivity : AppCompatActivity() {
             engine.onForeground()
         }
         ImageIdleReleaseController.onForeground()
+        val defensiveUnloadInProgress = reconcileDefensiveUnloadOnReturn()
         if (::localApiStatusCapsule.isInitialized) {
             localApiStatusCapsule.setActivityResumed(true)
         }
@@ -2341,6 +2375,7 @@ class MainActivity : AppCompatActivity() {
         }
         otaUpdateCoordinator.retryPendingInstall()
         refreshScannedModelsAsync()
+        if (!deviceCompatibilityNotices.isShowing) maybePromptForDownloadsStorageAccess()
         if (!::engine.isInitialized) return
         // The image model / generation parameters may have changed in the
         // configuration page while we were in the background.
@@ -2353,7 +2388,7 @@ class MainActivity : AppCompatActivity() {
         // The generate_image toggle changes the system prompt, which is only
         // read when a model is loaded: drop the resident model so the next
         // request picks the new prompt up.
-        if (isModelReady && loadedModelId != null &&
+        if (!isGenerationActive() && isModelReady && loadedModelId != null &&
             loadedModelId == LlamaEngine.getSelectedModel(applicationContext).id
         ) {
             val appliedTool = if (modelSessionCoordinatorDelegate.isInitialized()) {
@@ -2366,14 +2401,22 @@ class MainActivity : AppCompatActivity() {
             } else {
                 null
             }
-            if (ChatModelSessionCoordinator.isToolPromptStale(
-                    includeToolPromptCheck = true,
-                    appliedImageTool = appliedTool,
-                    currentImageTool = LlamaEngine.isImageToolEnabled(applicationContext),
-                    appliedAgentFingerprint = appliedAgentFingerprint,
-                    currentAgentFingerprint = agentToolsCoordinator.promptFingerprint(),
-                )
-            ) {
+            val reloadReason = ChatModelSessionCoordinator.resolveToolPromptReloadReason(
+                includeToolPromptCheck = true,
+                appliedImageTool = appliedTool,
+                currentImageTool = LlamaEngine.isImageToolEnabled(applicationContext),
+                appliedAgentFingerprint = appliedAgentFingerprint,
+                currentAgentFingerprint = agentToolsCoordinator.promptFingerprint(),
+            )
+            if (reloadReason != ChatModelSessionCoordinator.ToolPromptReloadReason.NONE) {
+                val toastRes = when (reloadReason) {
+                    ChatModelSessionCoordinator.ToolPromptReloadReason.IMAGE_TOOL_ONLY ->
+                        R.string.config_reload_for_prompt
+                    ChatModelSessionCoordinator.ToolPromptReloadReason.AGENT_TOOLS ->
+                        R.string.config_reload_for_tools
+                    ChatModelSessionCoordinator.ToolPromptReloadReason.NONE ->
+                        R.string.config_reload_for_tools
+                }
                 lifecycleScope.launch {
                     runCatchingNonCancellation { engine.unloadModel() }
                     isModelReady = false
@@ -2382,7 +2425,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     Toast.makeText(
                         this@MainActivity,
-                        R.string.config_reload_for_prompt,
+                        toastRes,
                         Toast.LENGTH_SHORT
                     ).show()
                 }
@@ -2394,6 +2437,10 @@ class MainActivity : AppCompatActivity() {
         // selected model. loadedModelId is read strictly from LlamaEngine so
         // handleUserInput() always detects loadedModelId != selected.id.
         val selectedOnResume = LlamaEngine.getSelectedModel(applicationContext)
+        if (returningFromInternal) syncSelectedModelUi()
+        if (inlineDownloadCoordinatorDelegate.isInitialized()) {
+            inlineDownloadCoordinator.onModelSelectionChanged(selectedOnResume.id)
+        }
         if (LlamaEngine.consumeModelSwitched(applicationContext)) {
             val hasVisibleTurns = messages.any {
                 it is ChatMessage.UserMessage || it is ChatMessage.AiMessage
@@ -2447,16 +2494,89 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        if (!prepareChatAfterSettingsLoad()) {
+        if (!defensiveUnloadInProgress && !prepareChatAfterSettingsLoad()) {
             restorePendingConversationIfReady()
         }
     }
 
     private fun refreshScannedModelsAsync() {
         lifecycleScope.launch {
-            withContext(Dispatchers.IO) { ScannedModelRegistry.refresh(applicationContext) }
-            if (isActivityResumed && ::engine.isInitialized) updateUIForModelType()
+            val refreshed = try {
+                withContext(Dispatchers.IO) { ScannedModelRegistry.refresh(applicationContext) }
+                true
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                Log.w(TAG, "Failed to refresh scanned models", error)
+                false
+            }
+            if (refreshed && isActivityResumed && !isFinishing && !isDestroyed) {
+                syncSelectedModelUi()
+                if (::engine.isInitialized) updateUIForModelType()
+            }
         }
+    }
+
+    private fun handleForegroundThermalUnload() {
+        requestGenerationStop()
+        cancelActiveImagePrefill()
+        isModelReady = false
+        showLoading(false)
+        if (modelSessionCoordinatorDelegate.isInitialized()) {
+            modelSessionCoordinator.resetAppliedPromptFingerprints()
+        }
+        val hasVisibleTurns = messages.any {
+            it is ChatMessage.UserMessage || it is ChatMessage.AiMessage
+        }
+        if (HtpLifecycleDefenseController.shouldMarkPendingRestoreOnReturn(
+                engineIsReady = false,
+                hasRestorableConversation = restorableConversationId() != null,
+                hasVisibleTurns = hasVisibleTurns,
+            )
+        ) {
+            pendingRestore = true
+        }
+        if (isActivityResumed && HtpLifecycleDefenseManager.consumePendingThermalNotice()) {
+            Toast.makeText(this, R.string.thermal_critical_unload_notice, Toast.LENGTH_LONG).show()
+        }
+        if (!isBusy() && !isLoadingConversation) {
+            enableTextInput()
+        }
+    }
+
+    private fun reconcileDefensiveUnloadOnReturn(): Boolean {
+        val returnState = HtpLifecycleDefenseManager.consumePendingReturnUnload()
+        val deferredThermalNotice = HtpLifecycleDefenseManager.consumePendingThermalNotice()
+        if (returnState == null && !deferredThermalNotice) return false
+
+        val reacquired = if (::engine.isInitialized) ensureLiveEngineInstance() else false
+        val engineReady = ::engine.isInitialized && !reacquired && engine.isReady
+        val hasVisibleTurns = messages.any {
+            it is ChatMessage.UserMessage || it is ChatMessage.AiMessage
+        }
+        val defensiveUnloadHappened = returnState != null
+        if (HtpLifecycleDefenseController.shouldMarkPendingRestoreOnReturn(
+                engineIsReady = engineReady && !defensiveUnloadHappened,
+                hasRestorableConversation = restorableConversationId() != null,
+                hasVisibleTurns = hasVisibleTurns,
+            )
+        ) {
+            pendingRestore = true
+        }
+        if (!engineReady || defensiveUnloadHappened) {
+            isModelReady = false
+            showLoading(false)
+            if (modelSessionCoordinatorDelegate.isInitialized()) {
+                modelSessionCoordinator.resetAppliedPromptFingerprints()
+            }
+            if (!engineReady && !isBusy() && !isLoadingConversation) {
+                enableTextInput()
+            }
+        }
+        if (returnState?.showThermalNotice == true || deferredThermalNotice) {
+            Toast.makeText(this, R.string.thermal_critical_unload_notice, Toast.LENGTH_LONG).show()
+        }
+        return defensiveUnloadHappened
     }
 
     private fun prepareChatAfterSettingsLoad(): Boolean =
@@ -2488,8 +2608,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
-        // The chat stream is tied to this screen: leaving it stops the answer.
-        requestGenerationStop()
+        // While Model Manager is visible, the chat job continues on this Activity.
+        // Its process-background observer handles leaving the app from that screen.
+        if ((application as MiniCPMApplication).isModelManagerVisible) navigatingInternalActivity = true
+        if (!navigatingInternalActivity) requestGenerationStop()
         // An image draw is not. It runs for a minute on the native thread and
         // cannot be interrupted; cancelling the job here would report a
         // failure while the GPU is still working. It keeps running and the

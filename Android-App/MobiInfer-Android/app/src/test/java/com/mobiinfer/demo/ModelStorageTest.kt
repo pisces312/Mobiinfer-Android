@@ -11,6 +11,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.nio.file.Files
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
@@ -32,6 +33,36 @@ class ModelStorageTest {
         override fun removeKeys(keys: Collection<String>) {
             for (k in keys) entries.remove(k)
         }
+    }
+
+    @Test
+    fun resumablePayloadExcludesLegacyReadmeLogsAndEmptyFiles() {
+        val root = tempFolder.newFolder("mix23-without-model-files")
+        File(root, "README.md").writeBytes(ByteArray(5250))
+        File(root, ".download.lock").createNewFile()
+        val models = File(root, "models").apply { mkdir() }
+        File(models, "runtime.log").writeText("previous run")
+        File(models, "benchmark.jsonl").writeText("{}")
+        File(models, "qwen4-les-hexagon.gguf.tmp").createNewFile()
+        File(root, "SHA256SUMS").writeText("checksums")
+        File(root, "experts-htp-tiled").apply { mkdir() }
+            .resolve("manifest.json").writeText("{}")
+
+        assertEquals(0L, ModelStorage.resumablePayloadBytes(root))
+    }
+
+    @Test
+    fun resumablePayloadCountsFinishedExpertShardsAndPartialGgufFiles() {
+        val root = tempFolder.newFolder("mix23-with-model-files")
+        val layer = File(root, "experts-htp-tiled").apply { mkdir() }
+            .resolve("layer_000.bin").apply { writeBytes(ByteArray(32)) }
+        val weight = File(root, "models").apply { mkdir() }
+            .resolve("qwen4-les-hexagon.gguf.tmp").apply { writeBytes(ByteArray(18)) }
+        File(root, "README.md").writeBytes(ByteArray(5250))
+
+        assertTrue(ModelStorage.isResumableModelPayload(layer))
+        assertTrue(ModelStorage.isResumableModelPayload(weight))
+        assertEquals(50L, ModelStorage.resumablePayloadBytes(root))
     }
 
     @Test
@@ -184,6 +215,63 @@ class ModelStorageTest {
         val afterRestart = requireNotNull(ModelStorage.cachedSha256(draft))
         assertEquals(first, afterRestart)
         assertEquals("Persisted fingerprint match must perform ZERO re-hashing", 0, ModelStorage.sha256ComputeCount.get())
+    }
+
+    @Test
+    fun stagedSha256CacheReusesHardLinksAndFollowsCommittedDirectory() {
+        val store = FakeDigestPersistence()
+        ModelStorage.resetDigestCacheForTest()
+        ModelStorage.attachDigestCacheStore(store, replaceExisting = true)
+        val root = tempFolder.newFolder("staged-digests")
+        val installed = File(root, "installed").apply { mkdir() }
+        val staged = File(root, "staged").apply { mkdir() }
+        val oldWeights = File(installed, "weights.gguf").apply { writeText("unchanged") }
+        val oldManifest = File(installed, "manifest.json").apply { writeText("old manifest") }
+        val weightsDigest = ModelStorage.cachedSha256(oldWeights)
+        val oldManifestDigest = ModelStorage.cachedSha256(oldManifest)
+
+        val stagedWeights = File(staged, oldWeights.name)
+        Files.createLink(stagedWeights.toPath(), oldWeights.toPath())
+        ModelStorage.reuseLinkedSha256(oldWeights, stagedWeights)
+        assertEquals(weightsDigest, ModelStorage.cachedSha256(stagedWeights))
+        assertEquals(2, ModelStorage.sha256ComputeCount.get())
+        val stagedManifest = File(staged, oldManifest.name).apply { writeText("new manifest") }
+        val newManifestDigest = ModelStorage.cachedSha256(stagedManifest)
+        assertNotEquals(oldManifestDigest, newManifestDigest)
+
+        Files.move(installed.toPath(), File(root, "backup").toPath())
+        Files.move(staged.toPath(), installed.toPath())
+        ModelStorage.publishStagedSha256(staged, installed)
+        assertFalse(store.entries.keys.any { it.startsWith(staged.canonicalPath + File.separator) })
+
+        ModelStorage.resetDigestCacheForTest()
+        ModelStorage.attachDigestCacheStore(store, replaceExisting = true)
+        assertEquals(weightsDigest, ModelStorage.cachedSha256(oldWeights))
+        assertEquals(newManifestDigest, ModelStorage.cachedSha256(oldManifest))
+        assertEquals(0, ModelStorage.sha256ComputeCount.get())
+    }
+
+    @Test
+    fun uncachedSha256ReportsBytesAndCancellationDoesNotCachePartialDigest() {
+        val file = tempFolder.newFile("legacy.gguf").apply {
+            writeBytes(ByteArray(1024 * 1024))
+        }
+        val bytesRead = mutableListOf<Long>()
+        org.junit.Assert.assertThrows(java.util.concurrent.CancellationException::class.java) {
+            ModelStorage.cachedSha256(file) { bytes ->
+                bytesRead += bytes
+                if (bytes > 0L) throw java.util.concurrent.CancellationException("Paused")
+            }
+        }
+        assertEquals(0L, bytesRead.first())
+        assertTrue(bytesRead.last() in 1L until file.length())
+
+        bytesRead.clear()
+        val digest = ModelStorage.cachedSha256(file) { bytesRead += it }
+        assertNotNull(digest)
+        assertEquals(file.length(), bytesRead.last())
+        assertTrue(bytesRead.zipWithNext().all { (previous, next) -> next > previous })
+        assertEquals(digest, ModelStorage.cachedSha256(file) { error("Cached file was read again") })
     }
 
     @Test
@@ -397,7 +485,7 @@ class ModelStorageTest {
                 persistedTmpOwner = { null },
                 pausedModelId = null,
             )
-            assertEquals("Legacy unowned shared .tmp must not light up untouched FP16", 0L, fp16LegacyUnowned)
+            assertEquals("Legacy unowned .tmp must not light up untouched FP16", 0L, fp16LegacyUnowned)
 
             // If FP16 explicitly takes over downloading the shared file, Q4 drops to 0.
             File(sharedDir, "$vaeName.tmp").writeBytes(ByteArray(4096))
@@ -555,5 +643,104 @@ class ModelStorageTest {
         val expected = main.length() + mmproj.length() + shard.length() + File(bundleDir, "experts-htp-tiled/manifest.json").length()
         assertEquals(expected, ModelStorage.bundlePayloadBytes(bundleDir, model))
         assertTrue(ModelStorage.bundlePayloadBytes(bundleDir, model) < bundleDir.walkTopDown().filter { it.isFile }.sumOf { it.length() })
+    }
+
+    @Test
+    fun deleteLocalPayloadInRootDeletesRootLevelAndSubdirStandaloneFilesWithoutTouchingNeighbors() {
+        val root = tempFolder.newFolder("standalone-payload-root")
+        val main = File(root, "foo.gguf").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        val tmpSibling = File(root, "foo.gguf.tmp").apply { writeBytes(byteArrayOf(9)) }
+        val neighbor = File(root, "bar.gguf").apply { writeBytes(byteArrayOf(4, 5)) }
+        val subDir = File(root, "gguf").apply { mkdirs() }
+        val subMain = File(subDir, "sub.gguf").apply { writeBytes(byteArrayOf(6, 7)) }
+        val subNeighbor = File(subDir, "other.gguf").apply { writeBytes(byteArrayOf(8)) }
+        val outside = tempFolder.newFolder("outside-standalone")
+        val outsideSecret = File(outside, "secret.gguf").apply { writeBytes(byteArrayOf(1)) }
+
+        val rootLevel = ModelInfo(
+            id = "local-root-level",
+            displayName = "foo",
+            descriptionResName = "bundle",
+            ggufFileName = "foo.gguf",
+            ggufBytes = main.length(),
+            localRelativePath = "foo.gguf",
+            localRootPath = root.absolutePath,
+            localFiles = listOf(LocalModelFile.capture(root, main)),
+        )
+        assertTrue(ModelStorage.deleteLocalPayloadInRoot(root, rootLevel))
+        assertFalse(main.exists())
+        assertTrue("Local deletion must not remove .tmp staging files", tmpSibling.isFile)
+        assertTrue(neighbor.isFile)
+        assertTrue(root.isDirectory)
+        // Already absent: returns false on a second call (fork semantics).
+        assertFalse(ModelStorage.deleteLocalPayloadInRoot(root, rootLevel))
+
+        val subLevel = ModelInfo(
+            id = "local-sub-level",
+            displayName = "sub",
+            descriptionResName = "bundle",
+            ggufFileName = "sub.gguf",
+            ggufBytes = subMain.length(),
+            localRelativePath = "gguf/sub.gguf",
+            localRootPath = root.absolutePath,
+            localFiles = listOf(LocalModelFile.capture(root, subMain)),
+        )
+        assertTrue(ModelStorage.deleteLocalPayloadInRoot(root, subLevel))
+        assertFalse(subMain.exists())
+        assertTrue(subDir.isDirectory)
+        assertTrue(subNeighbor.isFile)
+
+        val escaping = subLevel.copy(
+            id = "local-escape",
+            localRelativePath = "../outside-standalone/secret.gguf",
+            localBundleDir = "..",
+            localFiles = emptyList(),
+        )
+        assertFalse(ModelStorage.deleteLocalPayloadInRoot(root, escaping))
+        assertTrue("Traversal must never delete files outside root", outsideSecret.isFile)
+    }
+
+    @Test
+    fun deleteLocalPayloadInRootRemovesBundlePayloadButKeepsDirectoriesAndSiblings() {
+        val root = tempFolder.newFolder("bundle-payload-root")
+        val bundleDir = File(root, "my-bundle").apply { mkdirs() }
+        val main = File(bundleDir, "models/main.gguf").apply {
+            parentFile!!.mkdirs()
+            writeBytes(ByteArray(100) { 1 })
+        }
+        val mmproj = File(bundleDir, "models/mmproj.gguf").apply { writeBytes(ByteArray(40) { 2 }) }
+        val draft = File(bundleDir, "models/draft.gguf").apply { writeBytes(ByteArray(20) { 4 }) }
+        val shard = File(bundleDir, "experts-htp-tiled/layer_000.bin").apply {
+            parentFile!!.mkdirs()
+            writeBytes(ByteArray(300) { 3 })
+        }
+        val extraExpertFile = File(bundleDir, "experts-htp-tiled/custom.bin").apply { writeBytes(byteArrayOf(5)) }
+        val manifest = File(bundleDir, "experts-htp-tiled/manifest.json").apply { writeText("{}") }
+        val keepReadme = File(bundleDir, "README.md").apply { writeText("keep me") }
+        val keepExpertNotes = File(bundleDir, "experts-htp-tiled/notes.txt").apply { writeText("keep") }
+
+        val payloadFiles = listOf(main, mmproj, draft, shard, extraExpertFile, manifest)
+        val model = ModelInfo(
+            id = "local-bundle-del",
+            displayName = "bundle",
+            descriptionResName = "bundle",
+            ggufFileName = "models/main.gguf",
+            mmprojFileName = "models/mmproj.gguf",
+            draftFileName = "models/draft.gguf",
+            expertsDirectory = "experts-htp-tiled",
+            ggufBytes = main.length(),
+            localRelativePath = "my-bundle/models/main.gguf",
+            localRootPath = root.absolutePath,
+            localBundleDir = "my-bundle",
+            localFiles = payloadFiles.map { LocalModelFile.capture(root, it) },
+        )
+        assertTrue(ModelStorage.deleteLocalPayloadInRoot(root, model))
+        for (file in payloadFiles) assertFalse("${file.name} should be deleted", file.exists())
+        assertTrue(keepReadme.isFile)
+        assertTrue(keepExpertNotes.isFile)
+        assertTrue(bundleDir.isDirectory)
+        assertTrue(File(bundleDir, "models").isDirectory)
+        assertTrue(File(bundleDir, "experts-htp-tiled").isDirectory)
+        assertTrue(root.isDirectory)
     }
 }

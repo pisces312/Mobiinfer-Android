@@ -10,11 +10,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Scans the currently active model directory for user-supplied GGUF files and
- * exposes them as dynamic [ModelInfo] entries.
+ * Scans app-owned imports, the active model storage directory, and individual
+ * read-only GGUF references and exposes them as dynamic [ModelInfo] entries.
  *
- * - Built-in model payload paths are skipped so catalog models are never
- *   duplicated by scan results.
  * - Multi-file Hexagon MoE bundles (`models/` or `dense/` + `experts*` +
  *   `manifest.json`) are grouped into a single bundle [ModelInfo] rooted at
  *   the bundle directory so expert shards, draft GGUF, and mmproj resolve
@@ -22,7 +20,7 @@ import org.json.JSONObject
  * - mmproj / projector files, DSpark/DFlash draft GGUFs, hidden directories,
  *   and reserved app folders (`shared`, `tmp`, `cache`) are ignored as
  *   standalone models.
- * - Metadata is cached by (path, size, mtime) and the resulting list is
+ * - Metadata is cached by (path, size, mtime, inode) and the resulting list is
  *   persisted so a selected scanned model can still be resolved during cold
  *   start before the first asynchronous filesystem scan finishes.
  */
@@ -31,9 +29,10 @@ object ScannedModelRegistry {
     private const val PREFS_NAME = "scanned_models"
     private const val KEY_SNAPSHOT_JSON = "snapshot_json"
     private const val KEY_SNAPSHOT_MODE = "snapshot_storage_mode"
+    private const val KEY_REFERENCES = "read_only_sources"
 
     internal const val MAX_SCAN_DEPTH = 4
-    private val RESERVED_DIR_NAMES = setOf("shared", "tmp", "cache", ".trash")
+    internal val RESERVED_DIR_NAMES = setOf("shared", "tmp", "cache", "downloads", "previous", "payload", ".trash")
     private val DRAFT_ARCHITECTURES = setOf("dspark", "dflash")
     private val LAYER_BIN_REGEX = Regex("(?i)layer_\\d+\\.bin")
     private const val METADATA_CACHE_LIMIT = 512
@@ -51,6 +50,7 @@ object ScannedModelRegistry {
     private data class MetadataCacheEntry(
         val size: Long,
         val lastModified: Long,
+        val inode: Long,
         val metadata: GgufMetadataReader.Metadata,
     )
 
@@ -83,21 +83,20 @@ object ScannedModelRegistry {
     }
 
     /**
-     * Loads the persisted scan snapshot written by the previous successful
-     * [refresh]. Only applies when it matches the currently effective storage
-     * mode so switching between internal and public storage never shows stale
-     * entries from the other root.
+     * The snapshot restores selection before the first off-main scan. Only
+     * applies when the persisted storage mode still matches the effective mode.
      */
+    @Synchronized
     fun loadCached(context: Context) {
-        val appContext = context.applicationContext
+        val appContext = context.applicationContext ?: context
         val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val currentMode = try {
             ModelStorage.effectiveModelStorageMode(appContext)
         } catch (_: Throwable) {
-            ModelPrefsStore.MODEL_STORAGE_MODE_INTERNAL
+            null
         }
         val savedMode = prefs.getString(KEY_SNAPSHOT_MODE, null)
-        if (savedMode == null || savedMode != currentMode) {
+        if (savedMode != null && currentMode != null && savedMode != currentMode) {
             models = emptyList()
             return
         }
@@ -106,39 +105,175 @@ object ScannedModelRegistry {
             return
         }
         models = try {
-            parseSnapshot(json)
+            val parsed = parseSnapshot(json)
+            val needsActiveRoot = parsed.any { it.localSourcePath == null && it.localRootPath == null }
+            if (needsActiveRoot) {
+                val activeRootPath = ModelStorage.modelDirFile(appContext).canonicalFile.absolutePath
+                parsed.map { model ->
+                    if (model.localSourcePath == null && model.localRootPath == null) {
+                        model.copy(localRootPath = activeRootPath)
+                    } else {
+                        model
+                    }
+                }
+            } else {
+                parsed
+            }
         } catch (_: Throwable) {
             emptyList()
         }
     }
 
+    /** Only explicitly selected, independently readable files are registered by reference. */
+    @Synchronized
+    internal fun setReference(context: Context, file: File, keep: Boolean) {
+        val appContext = context.applicationContext ?: context
+        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val paths = prefs.getStringSet(KEY_REFERENCES, emptySet()).orEmpty().toMutableSet()
+        if (keep) paths.add(file.absolutePath) else paths.remove(file.absolutePath)
+        if (!prefs.edit().putStringSet(KEY_REFERENCES, paths).commit()) {
+            throw java.io.IOException("Could not save the local model selection")
+        }
+    }
+
     /**
-     * Performs a full filesystem scan of the active model directory. Safe to
-     * call from a background/IO dispatcher only.
+     * Scans app-owned imports, the active model directory (e.g. `Download/models`
+     * when granted, internal `files/models` otherwise), and read-only references.
+     * Safe to call from a background/IO dispatcher only.
      */
     @Synchronized
     fun refresh(context: Context): List<ModelInfo> {
-        val appContext = context.applicationContext
-        val mode = ModelStorage.effectiveModelStorageMode(appContext)
-        val root = ModelStorage.modelDirFile(appContext)
-        val scanned = try {
-            scanRoot(root, builtinManagedRelativePaths())
+        val appContext = context.applicationContext ?: context
+        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val reserved = builtinManagedRelativePaths()
+        val importDir = ModelStorage.importRoot(appContext)
+        val importScanned = try {
+            scanRoot(importDir, reserved)
         } catch (t: Throwable) {
-            Log.w(TAG, "Failed to scan local models under ${root.absolutePath}: ${t.message}")
+            Log.w(TAG, "Failed to scan local imports under ${importDir.absolutePath}: ${t.message}")
             emptyList()
         }
-        Log.i(TAG, "Scanned ${scanned.size} local GGUF model(s) under ${root.absolutePath}")
-        if (mode != ModelStorage.effectiveModelStorageMode(appContext)) return models
-        models = scanned
-        persistSnapshot(appContext, mode, scanned)
-        return scanned
+        val activeDir = try {
+            ModelStorage.modelDirFile(appContext)
+        } catch (_: Throwable) {
+            null
+        }
+        val importCanonical = runCatching { importDir.canonicalFile }.getOrNull()
+        val activeCanonical = activeDir?.let { runCatching { it.canonicalFile }.getOrNull() }
+        val activeScanned = if (activeDir != null && activeCanonical != importCanonical) {
+            try {
+                scanRoot(activeDir, reserved)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to scan active models under ${activeDir.absolutePath}: ${t.message}")
+                emptyList()
+            }
+        } else {
+            emptyList()
+        }
+        val previousModels = models
+        val referenced = prefs.getStringSet(KEY_REFERENCES, emptySet()).orEmpty()
+            .toList()
+            .sorted()
+            .mapNotNull { path ->
+                val previous = previousModels.firstOrNull { it.localSourcePath == path }
+                val file = File(path)
+                when {
+                    previous != null && ModelStorage.localModelsExistInRoot(file.parentFile ?: return@mapNotNull null, previous) ->
+                        previous
+                    GgufMetadataReader.hasTensorData(file) -> directModel(file) ?: previous
+                    else -> previous // Keep unavailable references removable.
+                }
+            }
+        // Prefer explicit read-only references, then app-owned imports, then active-root scans
+        // when the same physical GGUF is visible through more than one source.
+        val combined = mergeScanResults(referenced, importScanned, activeScanned)
+        val mode = try {
+            ModelStorage.effectiveModelStorageMode(appContext)
+        } catch (_: Throwable) {
+            null
+        }
+        val json = serializeSnapshot(combined)
+        val jsonChanged = prefs.getString(KEY_SNAPSHOT_JSON, null) != json
+        val modeChanged = mode != null && prefs.getString(KEY_SNAPSHOT_MODE, null) != mode
+        if (jsonChanged || modeChanged) {
+            val editor = prefs.edit().putString(KEY_SNAPSHOT_JSON, json)
+            if (mode != null) editor.putString(KEY_SNAPSHOT_MODE, mode)
+            editor.apply()
+        }
+        models = combined
+        return combined
+    }
+
+    /**
+     * Pure-JVM merge of scan groups in preference order (earlier groups win for
+     * the same canonical main GGUF). Ensures ids are unique even when two roots
+     * contain identical relative paths (scanRoot hashes relative paths), and
+     * returns a deterministic list sorted by id.
+     */
+    internal fun mergeScanResults(vararg groups: List<ModelInfo>): List<ModelInfo> {
+        val byIdentity = LinkedHashMap<String, ModelInfo>()
+        for (group in groups) {
+            for (model in group) {
+                val identity = canonicalMainIdentity(model)
+                if (identity !in byIdentity) byIdentity[identity] = model
+            }
+        }
+        val deduped = byIdentity.entries.sortedBy { it.key }.map { it.value }
+        val idCounts = deduped.groupingBy { it.id }.eachCount()
+        val usedIds = HashSet<String>()
+        val merged = deduped.map { model ->
+            val baseCandidate = if (idCounts[model.id]!! > 1) {
+                "local-" + shortHash(canonicalMainIdentity(model))
+            } else {
+                model.id
+            }
+            var candidate = baseCandidate
+            var salt = 0
+            while (!usedIds.add(candidate)) {
+                salt++
+                candidate = "local-" + shortHash("${canonicalMainIdentity(model)}#$salt")
+            }
+            if (candidate == model.id) model else model.copy(id = candidate, storageDirName = candidate)
+        }
+        return merged.sortedBy { it.id }
+    }
+
+    private fun canonicalMainIdentity(model: ModelInfo): String {
+        val file: File? = model.localSourcePath?.let { File(it) }
+            ?: model.localRootPath?.let { rootPath ->
+                model.localRelativePath?.let { rel -> File(rootPath, rel) }
+            }
+        if (file == null) return "legacy-local-id:" + model.id
+        return try {
+            file.canonicalFile.absolutePath
+        } catch (_: java.io.IOException) {
+            file.absolutePath
+        }
+    }
+
+    internal fun directModel(file: File): ModelInfo? {
+        val parent = file.parentFile ?: return null
+        if (!file.isFile || !file.canRead() || !file.name.endsWith(".gguf", true) ||
+            ModelStorage.resolveLocalScannedFile(parent, file.name) != file
+        ) return null
+        val metadata = readMetadataCached(file) ?: return null
+        if ((metadata.splitCount ?: 1) != 1 || !isMainModel(file, metadata) ||
+            LocalGgufParts.files(file, metadata, ::readMetadataCached)?.size != 1
+        ) return null
+        val main = buildScannedModel(file, file.name) ?: return null
+        val id = "local-" + shortHash(file.absolutePath)
+        return main.copy(
+            id = id, storageDirName = id, localSourcePath = file.absolutePath,
+            localFiles = listOf(LocalModelFile.capture(parent, file)), totalBytes = file.length(),
+        )
     }
 
     /**
      * Pure filesystem scan entry point. Returns dynamic [ModelInfo] entries for
      * every standalone `.gguf` file plus every multi-file Hexagon MoE bundle
      * under [root] (up to [MAX_SCAN_DEPTH]), excluding reserved paths and
-     * built-in payload paths.
+     * built-in payload paths. Returned models carry `localRootPath` pointing to
+     * the canonical [root] with `localRelativePath` relative to it.
      */
     internal fun scanRoot(
         root: File,
@@ -147,7 +282,7 @@ object ScannedModelRegistry {
         if (!root.isDirectory) return emptyList()
         val rootCanonical = try {
             root.canonicalFile
-        } catch (_: Throwable) {
+        } catch (_: java.io.IOException) {
             return emptyList()
         }
         val rootPrefix = rootCanonical.absolutePath.let {
@@ -155,6 +290,7 @@ object ScannedModelRegistry {
         }
         val candidates = ArrayList<Pair<File, String>>()
         val visitedDirs = ArrayList<Pair<File, String>>()
+        val parts = mutableMapOf<File, List<File>>()
 
         val visited = HashSet<File>()
         val queue = ArrayDeque<Pair<File, Int>>()
@@ -164,12 +300,12 @@ object ScannedModelRegistry {
             if (depth > MAX_SCAN_DEPTH) continue
             val children = try {
                 dir.listFiles()
-            } catch (_: Throwable) {
+            } catch (_: java.io.IOException) {
                 null
             } ?: continue
             val dirCanonical = try {
                 dir.canonicalFile
-            } catch (_: Throwable) {
+            } catch (_: java.io.IOException) {
                 continue
             }
             if (dirCanonical != rootCanonical && !dirCanonical.absolutePath.startsWith(rootPrefix)) {
@@ -187,7 +323,7 @@ object ScannedModelRegistry {
                 if (name.isBlank() || name.startsWith(".")) continue
                 if (child.isDirectory) {
                     if (depth >= MAX_SCAN_DEPTH) continue
-                    if (name in RESERVED_DIR_NAMES) continue
+                    if (name.lowercase(Locale.ROOT) in RESERVED_DIR_NAMES) continue
                     queue.add(child to depth + 1)
                     continue
                 }
@@ -199,14 +335,17 @@ object ScannedModelRegistry {
                 if (child.length() <= 0L) continue
                 val canonical = try {
                     child.canonicalFile
-                } catch (_: Throwable) {
+                } catch (_: java.io.IOException) {
                     continue
                 }
                 val canonicalPath = canonical.absolutePath
                 if (canonicalPath != rootCanonical.absolutePath && !canonicalPath.startsWith(rootPrefix)) continue
                 val relative = canonicalPath.removePrefix(rootPrefix).replace(File.separatorChar, '/')
                 if (canonical != child.absoluteFile || relative in reservedRelativePaths) continue
-                if (readMetadataCached(canonical) == null) continue
+                val metadata = readMetadataCached(canonical) ?: continue
+                if (!isMainModel(canonical, metadata)) continue
+                val files = LocalGgufParts.files(canonical, metadata, ::readMetadataCached) ?: continue
+                parts[canonical] = files
                 candidates.add(canonical to relative)
             }
         }
@@ -215,15 +354,41 @@ object ScannedModelRegistry {
             rootCanonical = rootCanonical,
             visitedDirs = visitedDirs,
             candidates = candidates,
-            reservedRelativePaths = reservedRelativePaths,
+            parts = parts,
         )
         val standalone = candidates
             .filter { it.second !in consumedRelPaths }
             .mapNotNull { (file, relative) ->
                 val model = buildScannedModel(file, relative) ?: return@mapNotNull null
-                if (model.architecture in DRAFT_ARCHITECTURES) null else model
+                val projector = if (candidates.count { it.first.parentFile == file.parentFile } == 1) {
+                    projectorBeside(file)
+                } else null
+                val files = parts.getValue(file) + listOfNotNull(projector)
+                model.copy(
+                    localFiles = files.map { LocalModelFile.capture(rootCanonical, it) },
+                    totalBytes = files.sumOf(File::length),
+                    mmprojFileName = projector?.name,
+                    mmprojOptionalForInference = projector != null,
+                )
             }
         return (bundles + standalone).sortedBy { it.localRelativePath }
+            .map { it.copy(localRootPath = rootCanonical.absolutePath) }
+    }
+
+    private fun isMainModel(file: File, metadata: GgufMetadataReader.Metadata): Boolean {
+        val architecture = metadata.architecture?.lowercase(Locale.ROOT) ?: return false
+        return architecture != "clip" && architecture !in DRAFT_ARCHITECTURES &&
+            (metadata.type == null || metadata.type == "model") &&
+            !file.name.contains("mmproj", true) && !isDraftFileName(file.name)
+    }
+
+    private fun projectorBeside(main: File): File? {
+        val parent = main.parentFile ?: return null
+        return parent.listFiles().orEmpty().singleOrNull {
+            it.isFile && it.name.startsWith("mmproj", true) && it.name.endsWith(".gguf", true) &&
+                ModelStorage.resolveLocalScannedFile(parent, it.name) == it &&
+                isStandaloneCompanion(it, "clip")
+        }
     }
 
     private fun isDraftFileName(name: String): Boolean {
@@ -231,20 +396,25 @@ object ScannedModelRegistry {
         return "dspark" in lower || "dflash" in lower
     }
 
-    private fun isDraftGguf(file: File): Boolean {
-        if (isDraftFileName(file.name)) return true
-        val arch = readMetadataCached(file)?.architecture?.lowercase(Locale.US)
-        return arch in DRAFT_ARCHITECTURES
+    // The vision projector and the native DFlash draft loader each
+    // accept one file. A name alone does not prove its role or completeness.
+    private fun isStandaloneCompanion(file: File, architecture: String): Boolean {
+        val meta = readMetadataCached(file) ?: return false
+        return meta.architecture == architecture && (meta.splitCount ?: 1) == 1 &&
+            LocalGgufParts.files(file, meta, ::readMetadataCached)?.size == 1
     }
 
     private fun readMetadataCached(file: File): GgufMetadataReader.Metadata? {
         val size = file.length()
         val modified = file.lastModified()
         val cacheKey = file.absolutePath
-        return metadataCache[cacheKey]?.takeIf { it.size == size && it.lastModified == modified }?.metadata
+        val inode = LocalModelFile.fileInode(file)
+        return metadataCache[cacheKey]?.takeIf {
+            it.size == size && it.lastModified == modified && it.inode == inode
+        }?.metadata
             ?: GgufMetadataReader.read(file)?.also { metadata ->
                 if (metadataCache.size >= METADATA_CACHE_LIMIT) metadataCache.clear()
-                metadataCache[cacheKey] = MetadataCacheEntry(size, modified, metadata)
+                metadataCache[cacheKey] = MetadataCacheEntry(size, modified, inode, metadata)
             }
     }
 
@@ -257,27 +427,14 @@ object ScannedModelRegistry {
         rootCanonical: File,
         visitedDirs: List<Pair<File, String>>,
         candidates: List<Pair<File, String>>,
-        reservedRelativePaths: Set<String>,
+        parts: Map<File, List<File>>,
     ): Pair<List<ModelInfo>, Set<String>> {
         val bundles = ArrayList<ModelInfo>()
         val consumedRelPaths = HashSet<String>()
-        val claimedBundleRoots = ArrayList<File>()
-
-        // Shallowest first so an outer bundle always claims its subtree before inner dirs.
-        val orderedDirs = visitedDirs.sortedWith(
-            compareBy<Pair<File, String>>(
-                { pair -> if (pair.second.isEmpty()) 0 else pair.second.count { it == '/' } + 1 },
-                { it.second },
-            )
-        )
-        for ((dir, dirRel) in orderedDirs) {
-            val dirPrefix = dir.absolutePath + File.separator
-            if (claimedBundleRoots.any { parent -> dir.absolutePath.startsWith(parent.absolutePath + File.separator) }) {
-                continue
-            }
+        for ((dir, dirRel) in visitedDirs) {
             val children = try {
                 dir.listFiles() ?: continue
-            } catch (_: Throwable) {
+            } catch (_: java.io.IOException) {
                 continue
             }
             val expertsDirs = children.filter { child ->
@@ -288,33 +445,19 @@ object ScannedModelRegistry {
             }.sortedBy { it.name }
             for (expertsDir in expertsDirs) {
                 val shardCount = expertsShardCount(dir, expertsDir.name) ?: continue
-                val expertsPrefix = try {
-                    expertsDir.canonicalFile.absolutePath + File.separator
-                } catch (_: Throwable) {
-                    continue
-                }
-                // Main dense GGUF candidates inside this bundle (excluding experts/ and draft/mmproj).
+                // Only the immediate dense/models folder belongs to this expert
+                // pack. A larger model elsewhere in the tree is independent.
                 val mainCandidates = candidates.filter { (file, _) ->
-                    val path = file.absolutePath
-                    path.startsWith(dirPrefix) && !path.startsWith(expertsPrefix) && !isDraftGguf(file)
+                    file.parentFile == File(dir, "models") || file.parentFile == File(dir, "dense")
                 }
-                if (mainCandidates.isEmpty()) continue
-                val mainPair = mainCandidates.minWithOrNull(
-                    compareBy<Pair<File, String>>(
-                        { if (it.first.name.lowercase(Locale.US).endsWith("-les-hexagon.gguf")) 0 else 1 },
-                        { -it.first.length() },
-                        { it.second },
-                    )
-                ) ?: continue
-                val (mainFile, mainRelToRoot) = mainPair
-                // A catalog-owned install path (e.g. qwen35-35b-a3b/models/...) is handled by the catalog card.
-                if (mainRelToRoot in reservedRelativePaths) continue
-
+                val (mainFile, mainRelToRoot) = mainCandidates.singleOrNull()
+                    ?: mainCandidates.singleOrNull { it.first.name.endsWith("-les-hexagon.gguf", true) }
+                    ?: continue
                 val mainRelToBundle = relativeInside(dir, mainFile) ?: continue
                 // Draft must live beside the main GGUF: native speculative loader scans its parent dir.
                 val draftFile = findBundleDraft(mainFile.parentFile ?: dir)
                 val draftRelToBundle = draftFile?.let { relativeInside(dir, it) }
-                val mmprojFile = ModelStorage.findSideloadedMmproj(dir, mainRelToBundle)
+                val mmprojFile = if (mainCandidates.size == 1) projectorBeside(mainFile) else null
                 val mmprojRelToBundle = mmprojFile?.let { relativeInside(dir, it) }
 
                 val bundleRelDir = dirRel.ifEmpty { "." }
@@ -336,25 +479,16 @@ object ScannedModelRegistry {
                     displayName = displayName.removeSuffix(")") + " · $folderLabel)"
                 }
 
-                val expertsTotalBytes = expertsDir.listFiles().orEmpty().sumOf {
-                    val file = ModelStorage.resolveLocalScannedFile(expertsDir, it.name)
-                    if (file?.isFile == true) file.length() else 0L
+                val expertFiles = expertsDir.listFiles().orEmpty().sortedBy { it.name }.filter {
+                    it.isFile && ModelStorage.resolveLocalScannedFile(expertsDir, it.name) == it
                 }
-                val totalBytes = mainFile.length() + expertsTotalBytes +
-                    (draftFile?.length() ?: 0L) + (mmprojFile?.length() ?: 0L)
-                val description = buildString {
-                    append("Local NPU bundle")
-                    append(" · ").append(architecture ?: "unknown")
-                    if (quant.isNotEmpty()) append(" · ").append(quant)
-                    if (draftFile != null) append(" · DSpark")
-                    if (mmprojFile != null) append(" · Vision")
-                    append(" · ").append(formatSize(totalBytes))
-                }
+                val files = parts.getValue(mainFile) + expertFiles + listOfNotNull(draftFile, mmprojFile)
+                val totalBytes = files.sumOf(File::length)
                 val id = "local-" + shortHash(mainRelToRoot)
                 bundles += ModelInfo(
                     id = id,
                     displayName = displayName,
-                    descriptionResName = description,
+                    descriptionResName = "local_import_label",
                     ggufFileName = mainRelToBundle,
                     mmprojFileName = mmprojRelToBundle,
                     mmprojOptionalForInference = true,
@@ -369,30 +503,10 @@ object ScannedModelRegistry {
                     architecture = architecture,
                     supportsThinkingFromMetadata = meta.supportsThinking,
                     localRelativePath = mainRelToRoot,
+                    localFiles = files.map { LocalModelFile.capture(rootCanonical, it) },
                     localBundleDir = bundleRelDir,
                 )
-                claimedBundleRoots.add(dir)
-                // Suppress the main GGUF (represented by this bundle card) plus any sibling
-                // weight variants inside the same bundle model dir (e.g. models/).
-                // Drafts and mmproj files are already skipped from standalone candidates.
-                val mainParentCanonical = try {
-                    (mainFile.parentFile ?: dir).canonicalFile
-                } catch (_: Throwable) {
-                    null
-                }
-                for ((file, rel) in candidates) {
-                    if (file == mainFile ||
-                        (mainParentCanonical != null && file.parentFile?.let { parent ->
-                            try {
-                                parent.canonicalFile == mainParentCanonical
-                            } catch (_: Throwable) {
-                                false
-                            }
-                        } == true)
-                    ) {
-                        consumedRelPaths += rel
-                    }
-                }
+                consumedRelPaths += mainRelToRoot
                 break // One experts bundle per directory.
             }
         }
@@ -415,7 +529,7 @@ object ScannedModelRegistry {
         if (!modelDir.isDirectory) return null
         val files = try {
             modelDir.listFiles() ?: return null
-        } catch (_: Throwable) {
+        } catch (_: java.io.IOException) {
             return null
         }
         return files.filter { file ->
@@ -423,7 +537,8 @@ object ScannedModelRegistry {
                 !file.name.startsWith(".") &&
                 file.name.endsWith(".gguf", ignoreCase = true) &&
                 file.length() > 0L &&
-                isDraftGguf(file)
+                ModelStorage.resolveLocalScannedFile(modelDir, file.name) == file &&
+                isStandaloneCompanion(file, "dflash")
         }.minWithOrNull(
             compareBy<File>(
                 { if (it.name.lowercase(Locale.US).contains("dspark")) 0 else 1 },
@@ -439,7 +554,7 @@ object ScannedModelRegistry {
             val target = child.canonicalFile.absolutePath
             if (!target.startsWith(base)) return null
             target.removePrefix(base).replace(File.separatorChar, '/')
-        } catch (_: Throwable) {
+        } catch (_: java.io.IOException) {
             null
         }
     }
@@ -459,17 +574,11 @@ object ScannedModelRegistry {
                 "$trimmedBase ($quant, Local)"
             else -> "$trimmedBase (Local)"
         }
-        val description = buildString {
-            append("Local GGUF")
-            append(" · ").append(architecture ?: "unknown")
-            if (quant.isNotEmpty()) append(" · ").append(quant)
-            append(" · ").append(formatSize(size))
-        }
         val id = "local-" + shortHash(relativePath)
         return ModelInfo(
             id = id,
             displayName = displayName,
-            descriptionResName = description,
+            descriptionResName = "local_import_label",
             ggufFileName = file.name,
             ggufBytes = size,
             storageDirName = id,
@@ -531,21 +640,10 @@ object ScannedModelRegistry {
         else -> ""
     }
 
-    internal fun formatSize(bytes: Long): String = when {
-        bytes >= 1_000_000_000L -> String.format(Locale.US, "%.2f GB", bytes / 1_000_000_000.0)
-        bytes >= 1_000_000L -> String.format(Locale.US, "%.1f MB", bytes / 1_000_000.0)
-        bytes >= 1_000L -> String.format(Locale.US, "%.1f KB", bytes / 1_000.0)
-        else -> "$bytes B"
-    }
-
     private fun shortHash(value: String): String {
-        val digest = try {
-            MessageDigest.getInstance("SHA-1").digest(value.toByteArray(Charsets.UTF_8))
-        } catch (_: Throwable) {
-            return value.hashCode().toUInt().toString(16).padStart(8, '0')
-        }
-        val hex = StringBuilder(10)
-        for (i in 0 until 5) {
+        val digest = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+        val hex = StringBuilder(24)
+        for (i in 0 until 12) {
             val b = digest[i].toInt() and 0xFF
             hex.append("0123456789abcdef"[b ushr 4])
             hex.append("0123456789abcdef"[b and 0x0F])
@@ -559,9 +657,15 @@ object ScannedModelRegistry {
             array.put(JSONObject().apply {
                 put("id", model.id)
                 put("displayName", model.displayName)
-                put("descriptionResName", model.descriptionResName)
                 put("ggufFileName", model.ggufFileName)
                 put("localRelativePath", model.localRelativePath ?: "")
+                put("sourcePath", model.localSourcePath ?: "")
+                put("localRootPath", model.localRootPath ?: "")
+                put("files", JSONArray().apply {
+                    for (file in model.localFiles) {
+                        put(JSONArray().put(file.path).put(file.size).put(file.modified).put(file.inode))
+                    }
+                })
                 put("localBundleDir", model.localBundleDir ?: "")
                 put("ggufBytes", model.ggufBytes ?: 0L)
                 put("quant", model.quant)
@@ -579,25 +683,6 @@ object ScannedModelRegistry {
         return array.toString()
     }
 
-    private fun persistSnapshot(context: Context, mode: String, list: List<ModelInfo>) {
-        try {
-            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val json = serializeSnapshot(list)
-            if (prefs.getString(KEY_SNAPSHOT_JSON, null) == json &&
-                prefs.getString(KEY_SNAPSHOT_MODE, null) == mode
-            ) {
-                return
-            }
-            prefs.edit()
-                .putString(KEY_SNAPSHOT_JSON, json)
-                .putString(KEY_SNAPSHOT_MODE, mode)
-                .apply()
-        } catch (_: Throwable) {
-            // Snapshot persistence is a cold-start convenience only; scan
-            // results remain available in memory even if writing fails.
-        }
-    }
-
     internal fun parseSnapshot(json: String): List<ModelInfo> {
         val array = JSONArray(json)
         val result = ArrayList<ModelInfo>(array.length())
@@ -607,12 +692,17 @@ object ScannedModelRegistry {
             val relativePath = obj.optString("localRelativePath").takeIf { it.isNotBlank() } ?: continue
             val fileName = obj.optString("ggufFileName").takeIf { it.isNotBlank() } ?: continue
             val displayName = obj.optString("displayName").takeIf { it.isNotBlank() } ?: fileName
-            val description = obj.optString("descriptionResName").takeIf { it.isNotBlank() } ?: displayName
             val bundleDir = obj.optString("localBundleDir").takeIf { it.isNotBlank() }
+            val files = obj.optJSONArray("files") ?: continue
+            val components = List(files.length()) { index ->
+                val file = files.getJSONArray(index)
+                LocalModelFile(file.getString(0), file.getLong(1), file.getLong(2), file.getLong(3))
+            }
+            if (components.firstOrNull()?.path != relativePath) continue
             result += ModelInfo(
                 id = id,
                 displayName = displayName,
-                descriptionResName = description,
+                descriptionResName = "local_import_label",
                 // For bundles ggufFileName is relative to the bundle root (e.g. models/x.gguf),
                 // so only strip directories for standalone entries.
                 ggufFileName = if (bundleDir != null) fileName.replace('\\', '/') else File(fileName).name,
@@ -630,6 +720,9 @@ object ScannedModelRegistry {
                 supportsThinkingFromMetadata = obj.optBoolean("supportsThinking", false),
                 localRelativePath = relativePath,
                 localBundleDir = bundleDir,
+                localFiles = components,
+                localSourcePath = obj.optString("sourcePath").takeIf { it.isNotBlank() },
+                localRootPath = obj.optString("localRootPath").takeIf { it.isNotBlank() },
             )
         }
         return result

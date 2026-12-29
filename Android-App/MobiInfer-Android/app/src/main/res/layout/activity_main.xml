@@ -134,6 +134,8 @@
                                 android:id="@+id/btn_model_power"
                                 android:layout_width="40dp"
                                 android:layout_height="40dp"
+                                android:minWidth="48dp"
+                                android:minHeight="48dp"
                                 android:background="?attr/selectableItemBackgroundBorderless"
                                 android:contentDescription="@string/model_power_start"
                                 android:src="@drawable/ic_power"

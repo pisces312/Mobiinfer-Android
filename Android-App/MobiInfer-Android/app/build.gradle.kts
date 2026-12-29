@@ -82,9 +82,9 @@ val hexagonSdkRoot = System.getenv("HEXAGON_SDK_ROOT")?.trim()?.takeIf { it.isNo
 // Lookup order:
 //   1. -PofficialReleaseLibsDir=<root containing arm64-v8a/*.so>
 //   2. -PofficialReleaseApk=<official APK> -> extract into build/official-release-libs
-//   3. Project-local official-release-libs/v0.5.13/arm64-v8a/*.so (not tracked in git)
+//   3. Project-local official-release-libs/v0.5.14/arm64-v8a/*.so (not tracked in git)
 //   4. Fallback to the legacy local native CMake build
-val officialReleaseVersion = "v0.5.13"
+val officialReleaseVersion = "v0.5.14"
 val officialReleaseApkPath: String? =
     (project.findProperty("officialReleaseApk") as String?)?.trim()?.takeIf { it.isNotEmpty() }
 val officialReleaseLibsDirProp: String? =
@@ -218,8 +218,8 @@ android {
         // to the WebP icons in mipmap-{m,h,xh,xxh,xxxh}dpi/.
         minSdk = 24
         targetSdk = 36
-        versionCode = 32
-        versionName = "0.5.13"
+        versionCode = 34
+        versionName = "0.5.14"
 
         // Where UpdateChecker looks for the update manifest. Kept out of the
         // Kotlin source so the endpoint can move without editing code:
@@ -468,6 +468,8 @@ android {
             // The HTP skel is a Qualcomm DSP6 ELF loaded by the DSP at runtime;
             // the NDK strip step must not touch it.
             keepDebugSymbols.add("**/libggml-htp-*.so")
+            // These ELF programs launch in a child process. Keep the loader layout intact.
+            keepDebugSymbols.addAll(listOf("**/libmobishell.so", "**/libmobilinux-*.so"))
             // FastRPC resolves the skel as a real file on disk (ADSP_LIBRARY_PATH
             // -> nativeLibraryDir). With extractNativeLibs=false the libs only
             // exist inside the APK and the DSP loader fails with
@@ -479,8 +481,8 @@ android {
 
 // Prefix both APK outputs with the project name so debug/release artifacts are
 // easy to identify outside the build directory:
-//   MobiInfer-Android-v0.5.13-debug.apk
-//   MobiInfer-Android-v0.5.13-release.apk
+//   MobiInfer-Android-v0.5.14-debug.apk
+//   MobiInfer-Android-v0.5.14-release.apk
 androidComponents {
     onVariants { variant ->
         val baseVersion = android.defaultConfig.versionName ?: "0.0.0"
@@ -534,6 +536,94 @@ val sdkRoot: String = System.getenv("ANDROID_HOME")
     ?: file("../local.properties").takeIf { it.exists() }?.readLines()
         ?.firstOrNull { it.startsWith("sdk.dir=") }?.substringAfter("=")
     ?: error("Cannot locate Android SDK — set ANDROID_HOME or local.properties")
+
+abstract class PrepareLinuxShell : Exec() {
+    @get:OutputDirectory abstract val shellAssets: DirectoryProperty
+    @get:OutputDirectory abstract val shellLibraries: DirectoryProperty
+}
+
+abstract class StageOfficialLinuxShellAssets : DefaultTask() {
+    @get:OutputDirectory abstract val shellAssets: DirectoryProperty
+}
+
+// Separate tasks give AGP distinct output paths. The full image is a test fixture only.
+abstract class StageLinuxShellTestImage : Exec() {
+    @get:OutputDirectory abstract val testAssets: DirectoryProperty
+}
+
+// Let AGP supply the per-variant output paths and wire up all consumers,
+// including the lint model. The Gradle user cache only stores verified inputs.
+androidComponents.onVariants { variant ->
+    val variantCap = variant.name.replaceFirstChar { it.uppercase() }
+    if (useOfficialReleaseLibs) {
+        // Reuse the official APK's CI-built Linux shell assets alongside official
+        // native libraries (which already include the PRoot/talloc binaries), so
+        // debug builds neither recompile PRoot locally nor duplicate those .so files.
+        val stageOfficialShell = tasks.register<StageOfficialLinuxShellAssets>("stage${variantCap}OfficialLinuxShellAssets") {
+            group = "build setup"
+            description = "Stage Linux shell assets from official release inputs for ${variant.name}"
+            val assetsProp = shellAssets
+            inputs.property("officialReleaseVersion", officialReleaseVersion)
+            doLast {
+                val destRoot = assetsProp.get().asFile.apply { deleteRecursively(); mkdirs() }
+                val preExtracted = officialReleaseRoot?.let { File(it, "assets/linux-shell") }
+                if (preExtracted != null && preExtracted.isDirectory) {
+                    preExtracted.copyRecursively(File(destRoot, "linux-shell"), overwrite = true)
+                } else {
+                    val apkPath = officialReleaseApkPath
+                        ?: error("Official Linux shell assets missing in $officialReleaseRoot and no -PofficialReleaseApk given")
+                    val outAssets = File(destRoot, "linux-shell").apply { mkdirs() }
+                    ZipFile(file(apkPath)).use { zip ->
+                        zip.entries().asSequence()
+                            .filter { !it.isDirectory && it.name.startsWith("assets/linux-shell/") }
+                            .forEach { entry ->
+                                val rel = entry.name.removePrefix("assets/linux-shell/")
+                                val target = File(outAssets, rel)
+                                target.parentFile?.mkdirs()
+                                zip.getInputStream(entry).use { input ->
+                                    target.outputStream().use { output -> input.copyTo(output) }
+                                }
+                            }
+                    }
+                }
+                require(File(destRoot, "linux-shell/image.properties").isFile) {
+                    "Official Linux shell assets incomplete in ${destRoot.absolutePath}"
+                }
+            }
+        }
+        variant.sources.assets?.addGeneratedSourceDirectory(stageOfficialShell, StageOfficialLinuxShellAssets::shellAssets)
+    } else {
+        val buildShell = tasks.register<PrepareLinuxShell>("prepare${variantCap}LinuxShell") {
+            group = "native"
+            description = "Build arm64 PRoot and index the optional Alpine image"
+            val dir = rootProject.file("tools/linux-shell")
+            val cache = gradle.gradleUserHomeDir.resolve("caches/mobi-linux-shell")
+            inputs.files(dir.resolve("prepare.py"), dir.resolve("dependencies.py"), dir.resolve("replace.h"), dir.resolve("launch.c"))
+            inputs.property("ndkVersion", MOBI_NDK_VERSION)
+            commandLine(
+                "python3", dir.resolve("prepare.py"),
+                "--ndk", "$sdkRoot/ndk/$MOBI_NDK_VERSION", "--cache", cache,
+            )
+            if (gradle.startParameter.isOffline) args("--offline")
+            doFirst {
+                args("--assets", shellAssets.get().asFile, "--libs", shellLibraries.get().asFile)
+            }
+        }
+        variant.sources.assets?.addGeneratedSourceDirectory(buildShell, PrepareLinuxShell::shellAssets)
+        variant.sources.jniLibs?.addGeneratedSourceDirectory(buildShell, PrepareLinuxShell::shellLibraries)
+    }
+    variant.androidTest?.sources?.assets?.let { assets ->
+        val fixture = tasks.register<StageLinuxShellTestImage>("stage${variant.name.replaceFirstChar { it.uppercase() }}LinuxShellTestImage") {
+            val dir = rootProject.file("tools/linux-shell")
+            val cache = gradle.gradleUserHomeDir.resolve("caches/mobi-linux-shell")
+            inputs.files(dir.resolve("prepare.py"), dir.resolve("dependencies.py"))
+            commandLine("python3", dir.resolve("prepare.py"), "--cache", cache)
+            if (gradle.startParameter.isOffline) args("--offline")
+            doFirst { args("--test-assets", testAssets.get().asFile) }
+        }
+        assets.addGeneratedSourceDirectory(fixture, StageLinuxShellTestImage::testAssets)
+    }
+}
 
 val v86StagedSo: File =
     layout.buildDirectory.file("generated-v86-jniLibs/arm64-v8a/libggml-cpu-v86.so").get().asFile
@@ -745,6 +835,7 @@ val imageGenJniFile = file("src/main/cpp/image_jni.cpp")
 val imageGenEnvGuardFile = file("src/main/cpp/android_env_guard.h")
 val imageGenPropRegistryFile = file("src/main/cpp/android_prop_registry.h")
 val imageGenJniUtf8File = file("src/main/cpp/jni_utf8.h")
+val imageGenRamTierFile = File(imageGenRepoRoot, "common/ram_tier.h")
 val imageGenLockFile = File(imageGenRepoRoot, "patches/sdcpp/source.lock")
 val imageGenPatchesDir = File(imageGenRepoRoot, "patches/sdcpp")
 val imageGenSourceCacheRoot = File(project.layout.buildDirectory.asFile.get(), "imagegen-source")
@@ -789,6 +880,7 @@ val imageGenBuildKey: String = run {
     feedFile("android_env_guard.h", imageGenEnvGuardFile)
     feedFile("android_prop_registry.h", imageGenPropRegistryFile)
     feedFile("jni_utf8.h", imageGenJniUtf8File)
+    feedFile("common/ram_tier.h", imageGenRamTierFile)
     digest.digest().joinToString("") { b -> "%02x".format(b) }.take(16)
 }
 
@@ -948,6 +1040,7 @@ val buildImageGen = tasks.register("buildImageGen") {
     if (imageGenJniFile.isFile) inputs.file(imageGenJniFile)
     if (imageGenEnvGuardFile.isFile) inputs.file(imageGenEnvGuardFile)
     if (imageGenJniUtf8File.isFile) inputs.file(imageGenJniUtf8File)
+    inputs.file(imageGenRamTierFile)
     inputs.file(imageGenLockFile)
     if (imageGenPatchesDir.isDirectory) inputs.dir(imageGenPatchesDir)
     outputs.file(imageGenStagedReady)
