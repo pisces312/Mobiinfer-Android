@@ -233,7 +233,7 @@ object ScannedModelRegistry {
                 salt++
                 candidate = "local-" + shortHash("${canonicalMainIdentity(model)}#$salt")
             }
-            if (candidate == model.id) model else model.copy(id = candidate, storageDirName = candidate)
+            if (candidate == model.id) model else model.copy(variant = model.variant.copy(id = candidate))
         }
         return merged.sortedBy { it.id }
     }
@@ -260,12 +260,7 @@ object ScannedModelRegistry {
         if ((metadata.splitCount ?: 1) != 1 || !isMainModel(file, metadata) ||
             LocalGgufParts.files(file, metadata, ::readMetadataCached)?.size != 1
         ) return null
-        val main = buildScannedModel(file, file.name) ?: return null
-        val id = "local-" + shortHash(file.absolutePath)
-        return main.copy(
-            id = id, storageDirName = id, localSourcePath = file.absolutePath,
-            localFiles = listOf(LocalModelFile.capture(parent, file)), totalBytes = file.length(),
-        )
+        return buildScannedModel(file, file.name, parent, listOf(file), sourcePath = file.absolutePath)
     }
 
     /**
@@ -359,17 +354,11 @@ object ScannedModelRegistry {
         val standalone = candidates
             .filter { it.second !in consumedRelPaths }
             .mapNotNull { (file, relative) ->
-                val model = buildScannedModel(file, relative) ?: return@mapNotNull null
                 val projector = if (candidates.count { it.first.parentFile == file.parentFile } == 1) {
                     projectorBeside(file)
                 } else null
                 val files = parts.getValue(file) + listOfNotNull(projector)
-                model.copy(
-                    localFiles = files.map { LocalModelFile.capture(rootCanonical, it) },
-                    totalBytes = files.sumOf(File::length),
-                    mmprojFileName = projector?.name,
-                    mmprojOptionalForInference = projector != null,
-                )
+                buildScannedModel(file, relative, rootCanonical, files, projector)
             }
         return (bundles + standalone).sortedBy { it.localRelativePath }
             .map { it.copy(localRootPath = rootCanonical.absolutePath) }
@@ -485,10 +474,9 @@ object ScannedModelRegistry {
                 val files = parts.getValue(mainFile) + expertFiles + listOfNotNull(draftFile, mmprojFile)
                 val totalBytes = files.sumOf(File::length)
                 val id = "local-" + shortHash(mainRelToRoot)
-                bundles += ModelInfo(
+                bundles += localModelInfo(
                     id = id,
                     displayName = displayName,
-                    descriptionResName = "local_import_label",
                     ggufFileName = mainRelToBundle,
                     mmprojFileName = mmprojRelToBundle,
                     mmprojOptionalForInference = true,
@@ -498,7 +486,6 @@ object ScannedModelRegistry {
                     expertsLayerCount = shardCount,
                     draftFileName = draftRelToBundle,
                     draftOptionalForInference = true,
-                    storageDirName = id,
                     quant = quant,
                     architecture = architecture,
                     supportsThinkingFromMetadata = meta.supportsThinking,
@@ -559,7 +546,14 @@ object ScannedModelRegistry {
         }
     }
 
-    private fun buildScannedModel(file: File, relativePath: String): ModelInfo? {
+    private fun buildScannedModel(
+        file: File,
+        relativePath: String,
+        root: File,
+        files: List<File>,
+        projector: File? = null,
+        sourcePath: String? = null,
+    ): ModelInfo? {
         val size = file.length()
         val meta = readMetadataCached(file) ?: return null
         val architecture = meta.architecture?.lowercase(Locale.US)
@@ -574,14 +568,17 @@ object ScannedModelRegistry {
                 "$trimmedBase ($quant, Local)"
             else -> "$trimmedBase (Local)"
         }
-        val id = "local-" + shortHash(relativePath)
-        return ModelInfo(
+        val id = "local-" + shortHash(sourcePath ?: relativePath)
+        return localModelInfo(
             id = id,
             displayName = displayName,
-            descriptionResName = "local_import_label",
             ggufFileName = file.name,
             ggufBytes = size,
-            storageDirName = id,
+            totalBytes = files.sumOf(File::length),
+            mmprojFileName = projector?.name,
+            mmprojOptionalForInference = projector != null,
+            localFiles = files.map { LocalModelFile.capture(root, it) },
+            localSourcePath = sourcePath,
             quant = quant,
             architecture = architecture,
             supportsThinkingFromMetadata = meta.supportsThinking,
@@ -603,9 +600,10 @@ object ScannedModelRegistry {
             addPayload(dir, model.draftFileName)
             addPayload(dir, model.acousticFileName)
             model.standardVariant?.let { std ->
-                val stdDir = "${model.id}-std"
-                addPayload(stdDir, std.ggufFileName)
-                addPayload(stdDir, std.mmprojFileName)
+                val stdDir = std.storageDir ?: model.id
+                addPayload(stdDir, std.gguf.path)
+                addPayload(stdDir, std.projector?.path)
+                addPayload(stdDir, std.acoustic?.path)
             }
         }
         for (model in ModelInfo.ALL_KNOWN_MODELS) addModel(model)
@@ -699,10 +697,9 @@ object ScannedModelRegistry {
                 LocalModelFile(file.getString(0), file.getLong(1), file.getLong(2), file.getLong(3))
             }
             if (components.firstOrNull()?.path != relativePath) continue
-            result += ModelInfo(
+            result += localModelInfo(
                 id = id,
                 displayName = displayName,
-                descriptionResName = "local_import_label",
                 // For bundles ggufFileName is relative to the bundle root (e.g. models/x.gguf),
                 // so only strip directories for standalone entries.
                 ggufFileName = if (bundleDir != null) fileName.replace('\\', '/') else File(fileName).name,
@@ -714,7 +711,6 @@ object ScannedModelRegistry {
                 totalBytes = obj.optLong("totalBytes", 0L),
                 expertsDirectory = obj.optString("expertsDirectory").takeIf { it.isNotBlank() },
                 expertsLayerCount = obj.optInt("expertsLayerCount", 40),
-                storageDirName = id,
                 quant = obj.optString("quant"),
                 architecture = obj.optString("architecture").takeIf { it.isNotBlank() },
                 supportsThinkingFromMetadata = obj.optBoolean("supportsThinking", false),

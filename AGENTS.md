@@ -15,7 +15,7 @@
 
 测试版默认走 `:app:assembleDebug`，复用同版本上游 debug APK 的 `arm64-v8a` 原生库。默认打包 Hexagon HTP v81，包括聊天与图像生成的 skel。R8 裁剪代码并保留 JNI 入口和回调，关闭混淆与资源裁剪。
 
-优先读取 `Android-App/MobiInfer-Android/official-release-libs/v0.5.14/arm64-v8a/`。该目录已忽略，可用 `-PofficialReleaseLibsDir=<含 arm64-v8a 的目录>` 覆盖，也可用 `-PofficialReleaseApk=<同版本上游 debug APK>` 让 Gradle 提取。原生库缺失且未指定覆盖时，Gradle 会走 CMake 构建。
+优先读取 `Android-App/MobiInfer-Android/official-release-libs/v0.5.15/arm64-v8a/`。该目录已忽略，可用 `-PofficialReleaseLibsDir=<含 arm64-v8a 的目录>` 覆盖，也可用 `-PofficialReleaseApk=<同版本上游 debug APK>` 让 Gradle 提取。原生库缺失且未指定覆盖时，Gradle 会走 CMake 构建。
 
 ```powershell
 $env:JAVA_HOME = 'D:\dev\jdk-25'
@@ -26,7 +26,7 @@ Set-Location 'D:\3rd-party-projects\Mobiinfer-Android\Android-App\MobiInfer-Andr
 & 'D:\dev\gradle-9.6.1\bin\gradle.bat' :app:testDebugUnitTest --console=plain
 ```
 
-当前产物为 `app/build/outputs/apk/debug/MobiInfer-Android-v0.5.14-debug.apk`，路径相对于 Android Gradle 项目。交付前用 `aapt dump badging` 核对包名和版本，用 `apksigner verify --verbose --print-certs` 验证本机 debug 签名。构建产物留在 Git 忽略的构建目录，签名凭据存放在仓库外。
+当前产物为 `app/build/outputs/apk/debug/MobiInfer-Android-v0.5.15-debug.apk`，路径相对于 Android Gradle 项目。交付前用 `aapt dump badging` 核对包名和版本，用 `apksigner verify --verbose --print-certs` 验证本机 debug 签名。构建产物留在 Git 忽略的构建目录，签名凭据存放在仓库外。
 
 ## 本地模型与自测
 

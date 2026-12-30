@@ -36,6 +36,18 @@ class ModelStorageTest {
     }
 
     @Test
+    fun deletingInstalledModelUnlinksExternalSymlinksWithoutDeletingTargets() {
+        val installed = tempFolder.newFolder("installed")
+        val external = tempFolder.newFolder("external")
+        val original = File(external, "weights.gguf").apply { writeText("preserved") }
+        Files.createSymbolicLink(File(installed, "external-model").toPath(), external.toPath())
+        File(installed, "local.gguf").writeText("removed")
+        assertTrue(ModelStorage.deleteDirectoryTreeSafe(installed))
+        assertFalse(installed.exists())
+        assertEquals("preserved", original.readText())
+    }
+
+    @Test
     fun resumablePayloadExcludesLegacyReadmeLogsAndEmptyFiles() {
         val root = tempFolder.newFolder("mix23-without-model-files")
         File(root, "README.md").writeBytes(ByteArray(5250))
@@ -589,11 +601,12 @@ class ModelStorageTest {
         mainGguf.parentFile!!.mkdirs()
         mainGguf.writeBytes(byteArrayOf(1, 2, 3))
 
-        val base = ModelInfo(
+        val base = localModelInfo(
             id = "local-abc12345",
             displayName = "bundle",
-            descriptionResName = "bundle",
             ggufFileName = "models/qwen35-les-hexagon.gguf",
+            ggufBytes = mainGguf.length(),
+            quant = "Q3_K",
             localRelativePath = "my-bundle/models/qwen35-les-hexagon.gguf",
             localBundleDir = "my-bundle",
         )
@@ -630,13 +643,15 @@ class ModelStorageTest {
         File(bundleDir, "SHA256SUMS").writeText("unrelated-checksum-lines")
         File(bundleDir, "README.md").writeText("unrelated-doc")
 
-        val model = ModelInfo(
+        val model = localModelInfo(
             id = "local-payload01",
             displayName = "bundle",
-            descriptionResName = "bundle",
             ggufFileName = "models/main.gguf",
+            ggufBytes = main.length(),
+            quant = "Q3_K",
             mmprojFileName = "models/mmproj.gguf",
             expertsDirectory = "experts-htp-tiled",
+            expertsLayerCount = 1,
             localRelativePath = "payload-bundle/models/main.gguf",
             localBundleDir = "payload-bundle",
         )
@@ -657,12 +672,12 @@ class ModelStorageTest {
         val outside = tempFolder.newFolder("outside-standalone")
         val outsideSecret = File(outside, "secret.gguf").apply { writeBytes(byteArrayOf(1)) }
 
-        val rootLevel = ModelInfo(
+        val rootLevel = localModelInfo(
             id = "local-root-level",
             displayName = "foo",
-            descriptionResName = "bundle",
             ggufFileName = "foo.gguf",
             ggufBytes = main.length(),
+            quant = "",
             localRelativePath = "foo.gguf",
             localRootPath = root.absolutePath,
             localFiles = listOf(LocalModelFile.capture(root, main)),
@@ -675,12 +690,12 @@ class ModelStorageTest {
         // Already absent: returns false on a second call (fork semantics).
         assertFalse(ModelStorage.deleteLocalPayloadInRoot(root, rootLevel))
 
-        val subLevel = ModelInfo(
+        val subLevel = localModelInfo(
             id = "local-sub-level",
             displayName = "sub",
-            descriptionResName = "bundle",
             ggufFileName = "sub.gguf",
             ggufBytes = subMain.length(),
+            quant = "",
             localRelativePath = "gguf/sub.gguf",
             localRootPath = root.absolutePath,
             localFiles = listOf(LocalModelFile.capture(root, subMain)),
@@ -691,7 +706,7 @@ class ModelStorageTest {
         assertTrue(subNeighbor.isFile)
 
         val escaping = subLevel.copy(
-            id = "local-escape",
+            variant = subLevel.variant.copy(id = "local-escape"),
             localRelativePath = "../outside-standalone/secret.gguf",
             localBundleDir = "..",
             localFiles = emptyList(),
@@ -720,15 +735,15 @@ class ModelStorageTest {
         val keepExpertNotes = File(bundleDir, "experts-htp-tiled/notes.txt").apply { writeText("keep") }
 
         val payloadFiles = listOf(main, mmproj, draft, shard, extraExpertFile, manifest)
-        val model = ModelInfo(
+        val model = localModelInfo(
             id = "local-bundle-del",
             displayName = "bundle",
-            descriptionResName = "bundle",
             ggufFileName = "models/main.gguf",
             mmprojFileName = "models/mmproj.gguf",
             draftFileName = "models/draft.gguf",
             expertsDirectory = "experts-htp-tiled",
             ggufBytes = main.length(),
+            quant = "",
             localRelativePath = "my-bundle/models/main.gguf",
             localRootPath = root.absolutePath,
             localBundleDir = "my-bundle",

@@ -82,9 +82,9 @@ val hexagonSdkRoot = System.getenv("HEXAGON_SDK_ROOT")?.trim()?.takeIf { it.isNo
 // Lookup order:
 //   1. -PofficialReleaseLibsDir=<root containing arm64-v8a/*.so>
 //   2. -PofficialReleaseApk=<official APK> -> extract into build/official-release-libs
-//   3. Project-local official-release-libs/v0.5.14/arm64-v8a/*.so (not tracked in git)
+//   3. Project-local official-release-libs/v0.5.15/arm64-v8a/*.so (not tracked in git)
 //   4. Fallback to the legacy local native CMake build
-val officialReleaseVersion = "v0.5.14"
+val officialReleaseVersion = "v0.5.15"
 val officialReleaseApkPath: String? =
     (project.findProperty("officialReleaseApk") as String?)?.trim()?.takeIf { it.isNotEmpty() }
 val officialReleaseLibsDirProp: String? =
@@ -218,8 +218,8 @@ android {
         // to the WebP icons in mipmap-{m,h,xh,xxh,xxxh}dpi/.
         minSdk = 24
         targetSdk = 36
-        versionCode = 34
-        versionName = "0.5.14"
+        versionCode = 35
+        versionName = "0.5.15"
 
         // Where UpdateChecker looks for the update manifest. Kept out of the
         // Kotlin source so the endpoint can move without editing code:
@@ -515,6 +515,7 @@ dependencies {
     }
     annotationProcessor("io.noties:prism4j-bundler:2.0.0")
     testImplementation(libs.junit)
+    testImplementation("org.json:json:20240303")
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
 }
@@ -839,7 +840,9 @@ val imageGenRamTierFile = File(imageGenRepoRoot, "common/ram_tier.h")
 val imageGenLockFile = File(imageGenRepoRoot, "patches/sdcpp/source.lock")
 val imageGenPatchesDir = File(imageGenRepoRoot, "patches/sdcpp")
 val imageGenSourceCacheRoot = File(project.layout.buildDirectory.asFile.get(), "imagegen-source")
-val imageGenSkels = listOf("v73", "v75", "v79", "v81", "v85")
+val imageGenSkels: List<String> =
+    (project.findProperty("imageGenSkels") as String?)?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }
+        ?: listOf("v73", "v75", "v79", "v81", "v85")
 // Guarded at runtime by CpuFeatures.imageGenCpuUnsupportedReason() and native
 // imagegen_check_cpu_support() (getauxval AT_HWCAP) before sdcpp/ggml-cpu runs.
 val imageGenCpuArmArch = "armv8.2-a+dotprod+fp16"
@@ -1239,7 +1242,7 @@ val prepareJniLibs = tasks.register("prepareJniLibs") {
                     imageGenLibNames.forEach { name ->
                         imageGenStagedDir.resolve(name).copyTo(outArm64.resolve(name), overwrite = true)
                     }
-                    logger.lifecycle("prepareJniLibs: packaged 7 verified imagegen libraries (key=$imageGenBuildKey)")
+                    logger.lifecycle("prepareJniLibs: packaged ${imageGenLibNames.size} verified imagegen libraries (key=$imageGenBuildKey)")
                 } else {
                     logger.lifecycle("prepareJniLibs: -PskipImageGen=1 and no matching bundle for key=$imageGenBuildKey; omitting imagegen libraries")
                 }
