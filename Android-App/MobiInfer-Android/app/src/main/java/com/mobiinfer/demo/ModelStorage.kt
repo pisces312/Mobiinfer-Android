@@ -479,7 +479,7 @@ object ModelStorage {
             .filter(::supportsSharedOmniSidecars)
             .map { File(modelsRoot, it.effectiveDirName) }.distinct().sortedBy { it.name })
             .filter {
-                val resolved = resolveLocalScannedFile(modelsRoot, it.relativeTo(modelsRoot).path)
+                val resolved = resolveLocalScannedFile(modelsRoot, it.relativeTo(modelsRoot).invariantSeparatorsPath)
                 resolved != null && resolved != canonicalOwnDir
             }
     }
@@ -612,7 +612,7 @@ object ModelStorage {
         return roots.any { root ->
             root.listFiles().orEmpty().any { file ->
                 file.name.startsWith("dspark", ignoreCase = true) && file.extension.equals("gguf", ignoreCase = true) &&
-                    (file.relativeToOrNull(canonicalDir)?.let { completeOmniFile(canonicalDir, it.path) } == null)
+                    (file.relativeToOrNull(canonicalDir)?.let { completeOmniFile(canonicalDir, it.invariantSeparatorsPath) } == null)
             }
         }
     }
@@ -645,7 +645,7 @@ object ModelStorage {
             projector == File(canonicalDir, projectorPath) && token2wav == File(canonicalDir, tokenPath)
         ) {
             val hasUnsafeToken2WavFiles = token2wav.walkTopDown().onEnter {
-                it == token2wav || resolveLocalScannedFile(token2wav, it.relativeTo(token2wav).path) != null
+                it == token2wav || resolveLocalScannedFile(token2wav, it.relativeTo(token2wav).invariantSeparatorsPath) != null
             }.any { entry ->
                 if (entry == token2wav) return@any false
                 val relative = entry.relativeTo(token2wav).invariantSeparatorsPath
@@ -687,7 +687,7 @@ object ModelStorage {
             link(projector, projectorPath)
             if (draft != null) link(draft, checkNotNull(model.draftFileName))
             token2wav.walkTopDown().onEnter {
-                it == token2wav || resolveLocalScannedFile(token2wav, it.relativeTo(token2wav).path) != null
+                it == token2wav || resolveLocalScannedFile(token2wav, it.relativeTo(token2wav).invariantSeparatorsPath) != null
             }.forEach { file ->
                 val path = file.relativeTo(token2wav).invariantSeparatorsPath
                 if (completeOmniFile(token2wav, path) != null) link(file, "$tokenPath/$path")

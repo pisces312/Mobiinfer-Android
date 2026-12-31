@@ -20,6 +20,26 @@ class MiniCpmO55CatalogTest {
     @get:Rule
     val tempFolder = TemporaryFolder()
 
+    private var nextIdentityToken = 1L
+
+    private fun hostFileIdentity(file: File): String? {
+        if (!file.exists()) return null
+        val attrs = Files.readAttributes(file.toPath(), java.nio.file.attribute.BasicFileAttributes::class.java)
+        attrs.fileKey()?.let { return it.toString() }
+        // Windows NTFS can return a null fileKey: pin a private hard-link token per inode
+        // so identity survives directory renames and still matches the moved file.
+        val tokenDir = File(tempFolder.root, ".inode-identity-tokens").apply { mkdirs() }
+        synchronized(tokenDir) {
+            val existing = tokenDir.listFiles().orEmpty().firstOrNull { token ->
+                runCatching { Files.isSameFile(token.toPath(), file.toPath()) }.getOrDefault(false)
+            }
+            if (existing != null) return existing.name
+            val token = File(tokenDir, "token-${nextIdentityToken++}")
+            Files.createLink(token.toPath(), file.toPath())
+            return token.name
+        }
+    }
+
     private fun populateBaseMoeFiles(root: File, model: ModelInfo): Long {
         val gguf = File(root, model.ggufFileName).apply {
             parentFile?.mkdirs()
@@ -440,7 +460,7 @@ class MiniCpmO55CatalogTest {
             val digest = ModelStorage.computeDigest(it, "SHA-256")
             // Keep the catalog expectation for discovery of the projector and draft.
             if (it in t2wFiles) ModelStorage.recordVerifiedSha256Internal(it, digest)
-            it.relativeTo(sibling).path to digest
+            it.relativeTo(sibling).invariantSeparatorsPath to digest
         }
         val view = requireNotNull(
             ModelStorage.prepareOmniSidecarView(cache, own, hq4, tts, isolateLlm = true, digests = digests),
@@ -662,9 +682,7 @@ class MiniCpmO55CatalogTest {
         assertTrue(donorFlow.setLastModified(originalMtime))
         val denyHardLinks: (File, File) -> Boolean = { _, _ -> false }
         val donorEncoder = File(donor, "$tokenPath/encoder-Q8_0.gguf")
-        val encoderInode = Files.readAttributes(
-            donorEncoder.toPath(), java.nio.file.attribute.BasicFileAttributes::class.java,
-        ).fileKey()
+        val encoderInode = hostFileIdentity(donorEncoder)
         assertNotNull(encoderInode)
         assertFalse(ModelStorage.deleteCatalogDirectory(donor, hq3, digests, denyHardLinks))
         assertTrue(donorEncoder.isFile)
@@ -678,9 +696,7 @@ class MiniCpmO55CatalogTest {
         assertFalse(donor.exists())
         assertEquals(
             encoderInode,
-            Files.readAttributes(
-                File(bundle, donorEncoder.name).toPath(), java.nio.file.attribute.BasicFileAttributes::class.java,
-            ).fileKey(),
+            hostFileIdentity(File(bundle, donorEncoder.name)),
         )
         assertEquals("unfinished", partial.readText())
         assertEquals(bundle, ModelStorage.resolveOmniToken2WavDir(sibling, hq4, digests))
