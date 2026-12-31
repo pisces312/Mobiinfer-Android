@@ -1,7 +1,9 @@
 package com.mobiinfer.demo
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.os.Build
+import android.system.Os
 import android.util.Log
 import androidx.annotation.Keep
 import com.mobiinfer.demo.diagnostics.MessageDiagnosticsSnapshot
@@ -183,6 +185,37 @@ class LlamaEngine private constructor(
 
         /** True on Hexagon v73/v75 devices constrained by the 32-bit HAP_mmap window. */
         fun isLowVmemDevice(): Boolean = activeLowVmem
+
+        /**
+         * True only when an explicit runtime capability profile opted into the
+         * HyperOS DMA-BUF cap. Xiaomi/HyperOS devices are no longer hard-capped
+         * automatically by brand (keeping only the first-launch notice and
+         * default-off elastic resize).
+         */
+        internal fun isHyperOsDmaBufCapped(): Boolean =
+            runtimeCapabilities?.hyperOsDmaBufCapped == true
+
+        /**
+         * Publishes [VisionResolutionPreset.HYPEROS_DMABUF_CAP_ENV] before native
+         * libraries load so C++ vision runtimes default to CPU encoding and
+         * post-encode `mmproj` unloading without clobbering any explicit override.
+         */
+        internal fun syncHyperOsDmaBufCapEnv(
+            hyperOsDmaBufCapped: Boolean,
+            setEnvIfAbsent: (name: String, value: String) -> Unit = { name, value ->
+                Os.setenv(name, value, /*overwrite=*/ false)
+            },
+        ): Boolean {
+            if (!hyperOsDmaBufCapped) return false
+            return runCatchingNonCancellation {
+                setEnvIfAbsent(VisionResolutionPreset.HYPEROS_DMABUF_CAP_ENV, "1")
+                true
+            }.onFailure { err ->
+                runCatchingNonCancellation {
+                    Log.w(TAG, "Failed to export ${VisionResolutionPreset.HYPEROS_DMABUF_CAP_ENV}", err)
+                }
+            }.getOrDefault(false)
+        }
 
         /** Actual backend executing the currently loaded model (may differ from probed after CPU fallback). */
         fun getLoadedBackend(): RuntimeBackend? = loadedBackend
@@ -470,12 +503,62 @@ class LlamaEngine private constructor(
         )
         fun markModelSwitched(context: Context) = ModelPrefsStore.markModelSwitched(context)
         fun consumeModelSwitched(context: Context): Boolean = ModelPrefsStore.consumeModelSwitched(context)
-        fun getImageMaxSliceNums(context: Context): Int = ModelPrefsStore.getImageMaxSliceNums(context)
+        internal fun getImageMaxSliceNums(
+            preferences: SharedPreferences,
+            hyperOsDmaBufCapped: Boolean,
+        ): Int {
+            val hasStored = preferences.contains(ModelPrefsStore.KEY_IMAGE_MAX_SLICE)
+            val stored = if (hasStored) {
+                try {
+                    preferences.getInt(
+                        ModelPrefsStore.KEY_IMAGE_MAX_SLICE,
+                        ModelPrefsStore.DEFAULT_IMAGE_SLICE,
+                    )
+                } catch (_: ClassCastException) {
+                    null
+                }
+            } else {
+                null
+            }
+            return VisionResolutionPreset.resolveEffectiveImageMaxSliceNums(
+                hasStoredValue = hasStored,
+                storedSliceNums = stored,
+                hyperOsDmaBufCapped = hyperOsDmaBufCapped,
+            )
+        }
+
+        fun getImageMaxSliceNums(context: Context): Int =
+            getImageMaxSliceNums(ModelPrefsStore.prefs(context), isHyperOsDmaBufCapped())
         fun setImageMaxSliceNumsPref(context: Context, n: Int) = ModelPrefsStore.setImageMaxSliceNumsPref(context, n)
         fun getImageScaleFactor(context: Context): Float = ModelPrefsStore.getImageScaleFactor(context, getActiveBackend())
         fun setImageScaleFactorPref(context: Context, factor: Float) = ModelPrefsStore.setImageScaleFactorPref(context, factor)
+
+        internal fun getVisionResolutionPreset(
+            preferences: SharedPreferences,
+            hyperOsDmaBufCapped: Boolean,
+        ): VisionResolutionPreset {
+            val hasStored = preferences.contains(ModelPrefsStore.KEY_VISION_RESOLUTION_MAX_TOKENS)
+            val stored = if (hasStored) {
+                try {
+                    preferences.getInt(
+                        ModelPrefsStore.KEY_VISION_RESOLUTION_MAX_TOKENS,
+                        ModelPrefsStore.DEFAULT_VISION_RESOLUTION_MAX_TOKENS,
+                    )
+                } catch (_: ClassCastException) {
+                    null
+                }
+            } else {
+                null
+            }
+            return VisionResolutionPreset.resolveEffectivePreset(
+                hasStoredValue = hasStored,
+                storedMaxTokens = stored,
+                hyperOsDmaBufCapped = hyperOsDmaBufCapped,
+            )
+        }
+
         fun getVisionResolutionPreset(context: Context): VisionResolutionPreset =
-            ModelPrefsStore.getVisionResolutionPreset(context)
+            getVisionResolutionPreset(ModelPrefsStore.prefs(context), isHyperOsDmaBufCapped())
 
         /**
          * Persists the user's Vision Resolution preset (`256 / 512 / 1024`) and pushes
@@ -1204,9 +1287,28 @@ class LlamaEngine private constructor(
                 } catch (e: Throwable) {
                     Log.w(TAG, "Capability probe unavailable, continuing with safe backend fallback", e)
                 }
-                val enabled = DeviceCapabilityProbeNative.restrictBackends(
-                    CapabilityProbePolicy.readyMask(capabilityProfile),
+                // Do not hard-cap Xiaomi/HyperOS devices by brand (keep only the
+                // first-launch NPU mmap notice and default-off elastic resize).
+                val hyperOsDmaBufCapped = false
+                val attemptInProcessHtpFallback = CapabilityProbePolicy.shouldAttemptInProcessHtpFallback(
+                    profile = capabilityProfile,
+                    initAllowHtp = initDecision.allowHtp,
+                    mediaTek = mediaTek,
                 )
+                val requestedMask = CapabilityProbePolicy.readyMask(capabilityProfile) or
+                    if (attemptInProcessHtpFallback) CapabilityProbePolicy.HTP else 0
+                if (attemptInProcessHtpFallback) {
+                    val reason = capabilityProfile?.backends?.get(ProbeBackend.HEXAGON)?.reasonCode ?: "probe_unavailable"
+                    Log.w(
+                        TAG,
+                        "Isolated HTP probe did not reach READY ($reason); falling back to crash-guarded in-process HTP init",
+                    )
+                    RuntimeLogBuffer.log(
+                        "backend",
+                        "Isolated HTP probe transient failure ($reason); retrying HTP in-process with crash guard",
+                    )
+                }
+                val enabled = DeviceCapabilityProbeNative.restrictBackends(requestedMask)
                 System.loadLibrary("mobiinfer")
                 runCatchingNonCancellation { nativeSetFilesDir(context.filesDir.absolutePath) }
                     .onFailure { Log.w(TAG, "Failed to register native files dir", it) }
@@ -1244,6 +1346,24 @@ class LlamaEngine private constructor(
                 val probedBackend = runCatchingNonCancellation { RuntimeBackend.fromNativeCode(nativeGetActiveBackend()) }
                     .getOrDefault(RuntimeBackend.CPU)
                 val probedDesc = runCatchingNonCancellation { nativeGetBackendDescription() }.getOrDefault("")
+                if (probedBackend.isHexagonNpu && !CapabilityProbePolicy.ready(capabilityProfile, ProbeBackend.HEXAGON)) {
+                    val reconciled = CapabilityProbePolicy.reconcileInProcessHtpProfile(
+                        profile = capabilityProfile,
+                        probedBackend = probedBackend,
+                        probedDesc = probedDesc,
+                        fallbackTier0 = { DeviceCapabilityProfile.staticFor(context) },
+                    )
+                    if (reconciled != null) {
+                        capabilityProfile = reconciled
+                        Log.i(TAG, "Reconciled in-process Hexagon NPU capability after isolated probe fallback ($probedDesc)")
+                        RuntimeLogBuffer.log("backend", "Reconciled in-process Hexagon NPU after isolated probe fallback ($probedDesc)")
+                    }
+                }
+                val effectiveEnabledMask = if (probedBackend.isHexagonNpu) {
+                    enabled or CapabilityProbePolicy.HTP
+                } else {
+                    enabled and CapabilityProbePolicy.HTP.inv()
+                }
                 val probedLowVmem = if (probedBackend.isHexagonNpu) {
                     try {
                         nativeIsLowVmem()
@@ -1268,19 +1388,19 @@ class LlamaEngine private constructor(
                     capabilityProfile?.backends?.get(ProbeBackend.HEXAGON)?.reasonCode != "hexagon_policy_disabled"
                 runtimeCapabilities = RuntimeCapabilities(
                     profile = capabilityProfile,
-                    enabledMask = enabled,
+                    enabledMask = effectiveEnabledMask,
                     activeBackend = probedBackend,
                     temporaryFallback = temporaryBackendFallback,
                     retryHtpOnRestart = retryHtpProbeOnRestart,
                     imageSkels = RuntimeCapabilities.imageSkels(File(nativeLibDir)),
-                    hyperOsDmaBufCapped = ModelPrefsStore.isXiaomiDevice(),
+                    hyperOsDmaBufCapped = hyperOsDmaBufCapped,
                 )
                 _activeBackend.value = probedBackend
                 _backendProbed.value = true
                 applyDefaultModelIfNeeded(context)
-                Log.i(TAG, "Probed runtime backend: $probedBackend ($formattedDesc, low_vmem=$probedLowVmem)")
-                RuntimeLogBuffer.log("backend", "Probed $probedBackend ($formattedDesc, low_vmem=$probedLowVmem)")
-                DebugLogBridge.dump("backend", "init: backend=$probedBackend desc=$formattedDesc low_vmem=$probedLowVmem")
+                Log.i(TAG, "Probed runtime backend: $probedBackend ($formattedDesc, low_vmem=$probedLowVmem, hyperos_dmabuf_cap=$hyperOsDmaBufCapped)")
+                RuntimeLogBuffer.log("backend", "Probed $probedBackend ($formattedDesc, low_vmem=$probedLowVmem, hyperos_dmabuf_cap=$hyperOsDmaBufCapped)")
+                DebugLogBridge.dump("backend", "init: backend=$probedBackend desc=$formattedDesc low_vmem=$probedLowVmem hyperos_dmabuf_cap=$hyperOsDmaBufCapped")
                 synchronized(dmaPaceLock) {
                     nativeLoaded = true
                     setDmaPaceModeNative(pendingDmaPaceMode)

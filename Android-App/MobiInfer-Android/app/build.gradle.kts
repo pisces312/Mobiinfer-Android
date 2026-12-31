@@ -84,7 +84,7 @@ val hexagonSdkRoot = System.getenv("HEXAGON_SDK_ROOT")?.trim()?.takeIf { it.isNo
 //   2. -PofficialReleaseApk=<official APK> -> extract into build/official-release-libs
 //   3. Project-local official-release-libs/v0.5.15/arm64-v8a/*.so (not tracked in git)
 //   4. Fallback to the legacy local native CMake build
-val officialReleaseVersion = "v0.5.15"
+val officialReleaseVersion = "v0.5.16.1"
 val officialReleaseApkPath: String? =
     (project.findProperty("officialReleaseApk") as String?)?.trim()?.takeIf { it.isNotEmpty() }
 val officialReleaseLibsDirProp: String? =
@@ -218,8 +218,8 @@ android {
         // to the WebP icons in mipmap-{m,h,xh,xxh,xxxh}dpi/.
         minSdk = 24
         targetSdk = 36
-        versionCode = 35
-        versionName = "0.5.15"
+        versionCode = 37
+        versionName = "0.5.16.1"
 
         // Where UpdateChecker looks for the update manifest. Kept out of the
         // Kotlin source so the endpoint can move without editing code:
@@ -514,6 +514,8 @@ dependencies {
         exclude(group = "org.jetbrains", module = "annotations-java5")
     }
     annotationProcessor("io.noties:prism4j-bundler:2.0.0")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
     testImplementation(libs.junit)
     testImplementation("org.json:json:20240303")
     androidTestImplementation(libs.androidx.junit)

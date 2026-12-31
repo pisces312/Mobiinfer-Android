@@ -9,7 +9,7 @@
 
 **在手机上本地运行 35B 级 MoE 大模型**
 
-[![Release](https://img.shields.io/badge/release-v0.5.13-blue)](https://github.com/IPADS-SAI/Mobiinfer-Android/releases)
+[![Release](https://img.shields.io/badge/release-v0.5.16-blue)](https://github.com/IPADS-SAI/Mobiinfer-Android/releases)
 [![Platform](https://img.shields.io/badge/platform-Android%20%7C%20Snapdragon%20%26%20Universal-3DDC84)](#)
 [![Backend](https://img.shields.io/badge/backend-Hexagon%20NPU%20%7C%20Vulkan%20GPU%20%7C%20CPU-blue)](#)
 [![Base](https://img.shields.io/badge/built%20on-llama.cpp--omni-orange)](#)
@@ -23,6 +23,8 @@
 ---
 
 ## 最新动态
+
+- **v0.5.16**：首次安装后，在 **模型管理（Model Management）→ 双工（Duplex）** 下载 **Crown HQ3** 或 **Crown HQ4**，再选择 **通话（Call）** 或 **按住说话（Hold-to-talk）**。源码构建使用 AGP 9.1.1 和 Gradle 9.3.1。双工环境变量见 [MiniCPM-o 5.5 开发指南](docs/multimodal/minicpmo5.5.md#full-duplex-runtime-settings)。
 
 - [2026.12.30] 🔥 发布 **MobiInfer-Android v0.5.15**：**Day-0 适配 MiniCPM-o 5.5 端侧全双工音视频通话与共享屏幕对话**。
 - [2026.12.27] 🚀 发布 **MobiInfer-Android v0.5.13**：上线 Qwen4 自研 **H-Quant 五档精度**与 **DFlashSpine** 投机解码，全面优化内存回收与稳定性。
@@ -73,8 +75,12 @@ MobiInfer-Android 引入完整的 **Qualcomm Hexagon NPU 后端**，在骁龙手
     <td align="center" valign="top">
       <video src="https://github.com/user-attachments/assets/03cb02a2-f94d-418e-ae91-20e0b6da3f31" width="180" controls muted loop playsinline></video>
     </td>
+  <td align="center" valign="top">
+      <video src="https://github.com/user-attachments/assets/da4f4f45-72dd-4cc4-a52f-5d443cd8384f" width="180" controls muted loop playsinline></video>
+    </td>
   </tr>
 </table>
+
 
 <table align="center">
   <tr>
@@ -203,9 +209,10 @@ adb install -r MobiInfer-Android-<version>.apk
 下载完成后，选中模型并开始对话。支持视觉输入的模型还可以附图提问。要确认实际使用的后端，请在模型加载完成后查看诊断日志中的 `Ready: … on CPU` 或 `Ready: … on GPU_VULKAN` 等记录。反馈兼容性问题时，请附上机型、应用版本、模型、实际后端、上下文长度和性能自测结果，隐去私人内容。
 
 ### 交流与问题反馈
-MobiInfer正在持续迭代中，欢迎大家加入**内测微信群**向我们反馈问题，也欢迎大家交流端侧技术。
+MobiInfer正在持续迭代中，欢迎大家加入**微信交流群**向我们反馈问题，也欢迎大家交流端侧技术。
 
-<img width="450" height="680" alt="image" src="https://github.com/user-attachments/assets/390f8f47-2312-4228-871b-9fb71e28e210" />
+<img width="450" height="680" alt="image" src="https://github.com/user-attachments/assets/69c4cf3a-532b-4f9e-add4-33f9a144d5e2" />
+
 
 ---
 
